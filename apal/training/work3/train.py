@@ -828,6 +828,7 @@ def run_training(
     r3_e04_audit: bool = False,
     shaping_audit: bool = False,
     query_program_path: str | Path | None = None,
+    query_feature_injection: bool = True,
     objective_weights: dict[str, Any] | None = None,
     raw_data_path: str | Path | None = None,
     run_id: str | None = None,
@@ -843,6 +844,8 @@ def run_training(
     if warmup_mode not in {"none", "uniform_baseline"}:
         raise ValueError("warmup_mode必须为none或uniform_baseline")
     profile = build_method_profile(method_variant)
+    if type(query_feature_injection) is not bool or (not profile.use_condition_queries and not query_feature_injection):
+        raise ValueError("查询特征注入开关仅支持QUERY的布尔配置")
     if (episode_manifest_path is not None or initial_checkpoint is not None) and not profile.use_condition_queries:
         raise ValueError("多实例与同结构初始化仅接受QUERY")
     if profile.use_condition_queries:
@@ -1005,6 +1008,7 @@ def run_training(
         max_station_workers=16,
         condition_queries=profile.use_condition_queries,
         query_program_path=query_program_path,
+        query_feature_injection=query_feature_injection,
     ).to(torch_device)
     initialization = (load_query_initial_weights(actor_critic, initial_checkpoint)
                       if initial_checkpoint is not None else None)
@@ -1073,6 +1077,7 @@ def run_training(
         "method_variant": profile.name,
         "method_profile": asdict(profile),
         "policy_input_semantics": actor_critic.input_semantics(),
+        "query_feature_injection": query_feature_injection if profile.use_condition_queries else None,
         "initialization": initialization,
         "episode_manifest_path": None if episode_manifest_path is None else str(Path(episode_manifest_path).resolve()),
         "query_program_path": None if query_program_path is None else str(Path(query_program_path)),
@@ -2893,6 +2898,7 @@ def main() -> None:
                            if "objective" in runtime_config else None),
         raw_data_path=runtime_config.paths.get("raw_data"),
         query_program_path=runtime_config.paths.get("query_program"),
+        query_feature_injection=runtime_config.runtime.get("query_feature_injection", True),
         episode_manifest_path=runtime_config.paths.get("episode_manifest"),
         initial_checkpoint=runtime_config.paths.get("initial_checkpoint"),
     )

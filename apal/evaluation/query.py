@@ -84,6 +84,7 @@ def evaluate_query_trajectory(
                       and math.isclose(env.cumulative_cost, objective.j_total, rel_tol=1e-8, abs_tol=1e-8))
     return {
         "method": actor.input_semantics(), "success": complete and feasible and ledger_matches,
+        "query_feature_injection": actor.query_feature_injection,
         "terminated": complete, "truncated": truncated or reason in {"time_budget", "decision_limit"},
         "termination_reason": reason, "decisions": steps, "elapsed_seconds": time.monotonic() - started,
         "completed_tasks": sum(task.status == TaskStatus.COMPLETED for task in env.state.tasks.values()),
@@ -150,7 +151,8 @@ def main() -> None:
         raise ValueError("此入口只接受QUERY配置")
     seed_work3_runtime(config.runtime.seed, deterministic=config.runtime.deterministic)
     torch.set_num_threads(config.runtime.main_num_threads)
-    actor = ActorCriticWork3(condition_queries=True, query_program_path=config.paths.get("query_program")).to(config.runtime.device)
+    actor = ActorCriticWork3(condition_queries=True, query_program_path=config.paths.get("query_program"),
+        query_feature_injection=config.runtime.get("query_feature_injection", True)).to(config.runtime.device)
     PPOTrainerWork3(actor, device=config.runtime.device, create_optimizer=False).load_checkpoint(str(args.checkpoint))
     weights = ObjectiveWeights(**OmegaConf.to_container(config.objective, resolve=True))
     scenario = None

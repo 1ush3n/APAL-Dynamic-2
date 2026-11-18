@@ -1,6 +1,7 @@
 runtime:
   run_mode: smoke
   method_profile: QUERY
+  query_feature_injection: true
   seed: 42
   deterministic: true
   num_envs: 2

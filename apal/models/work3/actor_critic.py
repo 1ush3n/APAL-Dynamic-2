@@ -459,6 +459,7 @@ class ActorCriticWork3(nn.Module):
         max_station_workers: int = 16,
         condition_queries: bool = False,
         query_program_path: str | Path | None = None,
+        query_feature_injection: bool = True,
     ) -> None:
         super().__init__()
         self.state_dim = state_dim
@@ -466,6 +467,9 @@ class ActorCriticWork3(nn.Module):
         self.hidden_dim = hidden_dim
         self.max_station_workers = max_station_workers
         self.condition_queries = condition_queries
+        if type(query_feature_injection) is not bool or (not condition_queries and not query_feature_injection):
+            raise ValueError("查询特征注入开关仅支持QUERY的布尔配置")
+        self.query_feature_injection = query_feature_injection
         self.query_program = load_condition_program(None if query_program_path is None else Path(query_program_path)) if condition_queries else None
 
         # 图骨干；encoder 保留为旧32维接口的补充状态分支和旧检查点兼容层。
@@ -635,6 +639,8 @@ class ActorCriticWork3(nn.Module):
             raise ValueError("查询程序来源指纹缺失或损坏")
 
     def _validate_condition_record(self, record: dict[str, Any]) -> None:
+        if record.get("query_feature_injection", True) is not self.query_feature_injection:
+            raise ValueError("PPO记录的查询特征注入组与Actor不匹配")
         self._validate_program_sources(tuple(record.get("query_program_hashes", ())))
         if (record.get("method_id") != METHOD_ID
             or tuple(record.get("condition_layout", CONDITION_LAYOUT)) != CONDITION_LAYOUT
@@ -757,6 +763,11 @@ class ActorCriticWork3(nn.Module):
             )
         return mask
 
+    def _query_projection(self, projection: nn.Linear, features: torch.Tensor) -> torch.Tensor:
+        projected = projection(features)
+        # 屏蔽完整投影（含偏置），图、分层及合法动作掩码继续使用原路径。
+        return projected if self.query_feature_injection else torch.zeros_like(projected)
+
     def _worker_logits(
         self, context: torch.Tensor, task_embed: torch.Tensor, selected_mask: torch.Tensor,
         query_features: torch.Tensor | None, worker_bias: torch.Tensor | None, num_workers: int,
@@ -766,7 +777,7 @@ class ActorCriticWork3(nn.Module):
         if self.condition_queries:
             if query_features is None:
                 raise ValueError("QUERY人员评分缺少原始条件")
-            logits = logits + self.query_worker_score(query_features.to(context.device)).squeeze(-1)
+            logits = logits + self._query_projection(self.query_worker_score, query_features.to(context.device)).squeeze(-1)
         if worker_bias is not None:
             logits[:num_workers] = logits[:num_workers] + worker_bias
         return logits
@@ -880,8 +891,11 @@ class ActorCriticWork3(nn.Module):
         """采样和重放共享候选节点、分层上下文及原始条件的投影。"""
         device = cand_feats.device
         candidate_count = len(cand_feats)
-        inputs = query_features.to(cand_feats.device) if self.condition_queries else cand_feats
-        cand_embed = self.task_proj(inputs)
+        if self.condition_queries:
+            assert query_features is not None
+            cand_embed = self._query_projection(self.task_proj, query_features.to(device))
+        else:
+            cand_embed = self.task_proj(cand_feats)
         candidate_task_node_indices = metadata.get("candidate_task_node_indices", ())
         if task_nodes is not None and candidate_task_node_indices:
             node_indices = torch.as_tensor(candidate_task_node_indices, device=device)
@@ -995,6 +1009,7 @@ class ActorCriticWork3(nn.Module):
             "query_version": snapshot.query_version,
             "query_program_hashes": snapshot.query_program_hashes,
             "query_task_features": query_task_features,
+            "query_feature_injection": self.query_feature_injection,
             "condition_layout": CONDITION_LAYOUT,
             "condition_normalization": CONDITION_NORMALIZATION,
         }
@@ -1071,7 +1086,7 @@ class ActorCriticWork3(nn.Module):
         if self.condition_queries:
             branch_conditions = torch.stack((query_task_features[task_idx],
                 ScheduleCondition(QueryStatus.UNKNOWN, reasons=("station",)).features(snapshot.current_time, snapshot.h0)))
-            branch_logits = branch_logits + self.query_branch_score(branch_conditions.to(device)).squeeze(-1)
+            branch_logits = branch_logits + self._query_projection(self.query_branch_score, branch_conditions.to(device)).squeeze(-1)
         can_reserve, can_postpone = snapshot.branch_masks[task_idx]
         if teacher_action is not None and not (can_reserve, can_postpone)[teacher_branch]:
             raise ValueError("教师动作被当前分支掩码禁止")
@@ -1196,7 +1211,7 @@ class ActorCriticWork3(nn.Module):
             alignment_conditions = torch.stack([
                 snapshot.query_tables[task_idx].best(tuple(chosen_worker_ids), align).features(
                     snapshot.current_time, snapshot.h0) for align in (0, 1)])
-            align_logits = align_logits + self.query_alignment_score(alignment_conditions.to(device)).squeeze(-1)
+            align_logits = align_logits + self._query_projection(self.query_alignment_score, alignment_conditions.to(device)).squeeze(-1)
             sample_record["query_alignment_features"] = alignment_conditions
             sample_record["query_worker_features"] = tuple(worker_conditions)
             sample_record["worker_prefixes"] = tuple(worker_prefixes)
@@ -1343,7 +1358,8 @@ class ActorCriticWork3(nn.Module):
             branch_input = torch.cat([e_ctx, chosen_task_embed], dim=-1)
             branch_logits = self.branch_head(branch_input).clone()
             if self.condition_queries:
-                branch_logits = branch_logits + self.query_branch_score(rec["query_branch_features"].to(device)).squeeze(-1)
+                branch_logits = branch_logits + self._query_projection(
+                    self.query_branch_score, rec["query_branch_features"].to(device)).squeeze(-1)
             candidate_masks = rec.get("candidate_branch_masks")
             if candidate_masks is not None:
                 if len(candidate_masks) != len(cand_feats) or not 0 <= task_idx < len(candidate_masks):
@@ -1454,7 +1470,8 @@ class ActorCriticWork3(nn.Module):
             align_input = torch.cat([e_ctx, chosen_task_embed, worker_mask], dim=-1)
             align_logits = self.align_head(align_input)
             if self.condition_queries:
-                align_logits = align_logits + self.query_alignment_score(rec["query_alignment_features"].to(device)).squeeze(-1)
+                align_logits = align_logits + self._query_projection(
+                    self.query_alignment_score, rec["query_alignment_features"].to(device)).squeeze(-1)
             dist_align = Categorical(logits=align_logits)
             align_act = rec.get("align", rec.get("align_selection", 0))
             lp_align = dist_align.log_prob(torch.as_tensor(align_act, device=device))

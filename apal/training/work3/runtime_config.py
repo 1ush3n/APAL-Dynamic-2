@@ -201,6 +201,10 @@ def validate_work3_runtime_config(config: DictConfig) -> None:
         raise ValueError("smoke不得设置runtime.successful_batch_target")
     if config.runtime.method_profile not in {"QUERY", "B", "C", "D", "E", "F", "G"}:
         raise ValueError("runtime.method_profile仅支持QUERY或历史B/C/D/E/F/G")
+    if "query_feature_injection" in config.runtime and (
+        not query_method or type(config.runtime.query_feature_injection) is not bool
+    ):
+        raise ValueError("runtime.query_feature_injection仅支持QUERY的布尔配置")
     if not query_method:
         validate_time_head_initialization(str(config.runtime.time_head_initialization),
                                          OmegaConf.select(config, "paths.time_head_checkpoint"))

@@ -516,6 +516,8 @@ class PPOTrainerWork3:
             "query_program_source": (None if self.actor_critic.query_program is None
                                      else self.actor_critic.query_program.fingerprint),
         }
+        if self.actor_critic.condition_queries:
+            checkpoint["query_feature_injection"] = self.actor_critic.query_feature_injection
         if self.optimizer is not None:
             checkpoint["optimizer_state"] = self.optimizer.state_dict()
         if self.time_head is not None:
@@ -534,6 +536,8 @@ class PPOTrainerWork3:
         expected_semantics = self.actor_critic.input_semantics()
         observed_semantics = dict(checkpoint.get("policy_input_semantics", {"method_id": "historical_time_v3"}))
         if self.actor_critic.condition_queries:
+            if checkpoint.get("query_feature_injection", True) is not self.actor_critic.query_feature_injection:
+                raise ValueError("检查点的查询特征注入组与Actor不匹配")
             from apal.envs.work3.scheduling_queries import QUERY_VERSION, CONDITION_NORMALIZATION
             observed_semantics.pop("query_program_hash", None)
             # 已发布v1只有来源绑定过严；归一化未改变，允许显式补全该历史字段。

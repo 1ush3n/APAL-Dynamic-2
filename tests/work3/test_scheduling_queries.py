@@ -379,6 +379,60 @@ def test_query_policy_replays_without_live_queries_and_updates(tmp_path: Path) -
         historical.load_checkpoint(str(path))
 
 
+def test_query_injection_ablation_keeps_masks_and_replay_contract(tmp_path: Path) -> None:
+    from .test_work3_m02_disturbed_pulse_trace import TEAMS, _two_aircraft_env_after_first_pulse
+    from apal.models.work3.ppo_trainer import PPOTrainerWork3
+
+    torch.set_num_threads(1)
+    torch.manual_seed(42)
+    env = _two_aircraft_env_after_first_pulse(tmp_path)
+    full = ActorCriticWork3(condition_queries=True, hidden_dim=16)
+    masked = ActorCriticWork3(condition_queries=True, hidden_dim=16, query_feature_injection=False)
+    masked.load_state_dict(full.state_dict(), strict=True)
+    snapshot = full.make_decision_snapshot(env, torch.zeros(32), torch.zeros(2))
+    teacher = {"branch": ActionBranch.STATION_EXECUTE, "task_key": "0_18", "team": TEAMS[18], "align": 1}
+    inputs = (snapshot.state_features.unsqueeze(0), snapshot.time_features.unsqueeze(0))
+    records = []
+    for actor in (full, masked):
+        _, lp, _, record = actor.select_snapshot(snapshot, teacher_action=teacher)
+        records.append(record)
+        value, replay, entropy, parts = actor.evaluate_action_log_probs(*inputs, [record], return_components=True)
+        assert replay.item() == pytest.approx(lp, abs=1e-5)
+
+        def perturb(matrix: torch.Tensor) -> torch.Tensor:
+            # 每个候选行增加不同数值，避免 softmax 的常量平移抵消差异。
+            return matrix + torch.arange(1, len(matrix) + 1, dtype=matrix.dtype).unsqueeze(1)
+
+        changed = {**record, **{key: perturb(record[key]) for key in (
+            "query_task_features", "query_branch_features", "query_alignment_features",
+        )}, "query_worker_features": tuple(perturb(raw) for raw in record["query_worker_features"])}
+        altered = actor.evaluate_action_log_probs(*inputs, [changed], return_components=True)
+        if actor is full:
+            assert not torch.equal(replay, altered[1])
+        else:
+            for original, observed in zip((value, replay, entropy), altered[:3], strict=True):
+                assert torch.equal(original, observed)
+            assert all(torch.equal(raw, altered[3][0][key]) for key, raw in parts[0].items())
+            projections = (actor.task_proj, actor.query_branch_score, actor.query_worker_score,
+                           actor.query_alignment_score)
+            assert all(grad is None for grad in torch.autograd.grad(
+                replay.sum(), tuple(layer.bias for layer in projections), allow_unused=True,
+            ))
+    for key in ("candidate_task_keys", "candidate_branch_masks", "worker_prefixes"):
+        assert records[0][key] == records[1][key]
+    assert torch.equal(records[0]["query_task_features"], records[1]["query_task_features"])
+
+    for actor, other, record in ((full, masked, records[0]), (masked, full, records[1])):
+        with pytest.raises(ValueError, match="查询特征注入"):
+            other.evaluate_action_log_probs(*inputs, [record])
+        path = tmp_path / f"query_{actor.query_feature_injection}.pt"
+        trainer = PPOTrainerWork3(actor, create_optimizer=False)
+        trainer.save_checkpoint(str(path))
+        trainer.load_checkpoint(str(path))
+        with pytest.raises(ValueError, match="查询特征注入"):
+            PPOTrainerWork3(other, create_optimizer=False).load_checkpoint(str(path))
+
+
 def test_capacity_efficiency_unknown_predecessor_and_prefix() -> None:
     from apal.envs.work3.scheduling_queries import SchedulingQueries, QueryStatus
     from apal.envs.work3.core_types import TaskStatus
