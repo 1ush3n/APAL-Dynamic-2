@@ -205,6 +205,12 @@ def validate_work3_runtime_config(config: DictConfig) -> None:
         not query_method or type(config.runtime.query_feature_injection) is not bool
     ):
         raise ValueError("runtime.query_feature_injection仅支持QUERY的布尔配置")
+    if "query_injection_scope" in config.runtime:
+        from apal.models.work3.actor_critic import QUERY_INJECTION_SCOPES
+        scope = config.runtime.query_injection_scope
+        if (not query_method or scope not in QUERY_INJECTION_SCOPES
+                or (scope != "all" and not config.runtime.get("query_feature_injection", True))):
+            raise ValueError("无效的runtime.query_injection_scope")
     if not query_method:
         validate_time_head_initialization(str(config.runtime.time_head_initialization),
                                          OmegaConf.select(config, "paths.time_head_checkpoint"))

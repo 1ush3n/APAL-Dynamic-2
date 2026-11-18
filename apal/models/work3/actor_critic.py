@@ -66,6 +66,7 @@ from apal.models.work3.graph_builder import (
 from apal.utils.work3.multi_aircraft_baseline import MultiAircraftBaseline
 
 TEAM_SET_CACHE_VERSION = "work3_team_set_v1"
+QUERY_INJECTION_SCOPES = ("all", "worker", "alignment")
 
 
 class Work3GraphEncoder(nn.Module):
@@ -460,6 +461,7 @@ class ActorCriticWork3(nn.Module):
         condition_queries: bool = False,
         query_program_path: str | Path | None = None,
         query_feature_injection: bool = True,
+        query_injection_scope: str = "all",
     ) -> None:
         super().__init__()
         self.state_dim = state_dim
@@ -470,6 +472,10 @@ class ActorCriticWork3(nn.Module):
         if type(query_feature_injection) is not bool or (not condition_queries and not query_feature_injection):
             raise ValueError("查询特征注入开关仅支持QUERY的布尔配置")
         self.query_feature_injection = query_feature_injection
+        if (query_injection_scope not in QUERY_INJECTION_SCOPES
+                or (query_injection_scope != "all" and not (condition_queries and query_feature_injection))):
+            raise ValueError("无效的查询注入位置")
+        self.query_injection_scope = query_injection_scope
         self.query_program = load_condition_program(None if query_program_path is None else Path(query_program_path)) if condition_queries else None
 
         # 图骨干；encoder 保留为旧32维接口的补充状态分支和旧检查点兼容层。
@@ -641,6 +647,8 @@ class ActorCriticWork3(nn.Module):
     def _validate_condition_record(self, record: dict[str, Any]) -> None:
         if record.get("query_feature_injection", True) is not self.query_feature_injection:
             raise ValueError("PPO记录的查询特征注入组与Actor不匹配")
+        if record.get("query_injection_scope", "all") != self.query_injection_scope:
+            raise ValueError("PPO记录的查询注入位置与Actor不匹配")
         self._validate_program_sources(tuple(record.get("query_program_hashes", ())))
         if (record.get("method_id") != METHOD_ID
             or tuple(record.get("condition_layout", CONDITION_LAYOUT)) != CONDITION_LAYOUT
@@ -766,7 +774,20 @@ class ActorCriticWork3(nn.Module):
     def _query_projection(self, projection: nn.Linear, features: torch.Tensor) -> torch.Tensor:
         projected = projection(features)
         # 屏蔽完整投影（含偏置），图、分层及合法动作掩码继续使用原路径。
-        return projected if self.query_feature_injection else torch.zeros_like(projected)
+        scope = self.query_injection_scope
+        enabled = self.query_feature_injection and (scope == "all"
+            or (scope == "worker" and projection is self.query_worker_score)
+            or (scope == "alignment" and projection is self.query_alignment_score))
+        return projected if enabled else torch.zeros_like(projected)
+
+    @torch.no_grad()
+    def zero_query_projections(self) -> None:
+        """将纯查询输出置零，保留训练梯度；只用于随机初始化。"""
+        if not self.condition_queries:
+            raise ValueError("历史时间网络没有纯查询投影")
+        for layer in (self.task_proj, self.query_branch_score, self.query_worker_score, self.query_alignment_score):
+            layer.weight.zero_()
+            layer.bias.zero_()
 
     def _worker_logits(
         self, context: torch.Tensor, task_embed: torch.Tensor, selected_mask: torch.Tensor,
@@ -1010,6 +1031,7 @@ class ActorCriticWork3(nn.Module):
             "query_program_hashes": snapshot.query_program_hashes,
             "query_task_features": query_task_features,
             "query_feature_injection": self.query_feature_injection,
+            "query_injection_scope": self.query_injection_scope,
             "condition_layout": CONDITION_LAYOUT,
             "condition_normalization": CONDITION_NORMALIZATION,
         }

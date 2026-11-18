@@ -433,6 +433,48 @@ def test_query_injection_ablation_keeps_masks_and_replay_contract(tmp_path: Path
             PPOTrainerWork3(other, create_optimizer=False).load_checkpoint(str(path))
 
 
+def test_query_placement_and_zero_initialization(tmp_path: Path) -> None:
+    from .test_work3_m02_disturbed_pulse_trace import TEAMS, _two_aircraft_env_after_first_pulse
+    from apal.models.work3.ppo_trainer import PPOTrainerWork3
+
+    env = _two_aircraft_env_after_first_pulse(tmp_path)
+    torch.set_num_threads(1)
+    torch.manual_seed(42)
+    a = ActorCriticWork3(condition_queries=True, hidden_dim=16, query_feature_injection=False)
+    c = ActorCriticWork3(condition_queries=True, hidden_dim=16, query_injection_scope="worker")
+    d = ActorCriticWork3(condition_queries=True, hidden_dim=16)
+    for actor in (c, d):
+        actor.load_state_dict(a.state_dict())
+    d.zero_query_projections()
+    assert all(not torch.count_nonzero(v) for k, v in d.state_dict().items()
+               if k.startswith(("task_proj.", "query_")))
+    snap = a.make_decision_snapshot(env, torch.zeros(32), torch.zeros(2))
+    inputs = (snap.state_features.unsqueeze(0), snap.time_features.unsqueeze(0))
+    action = {"branch": ActionBranch.STATION_EXECUTE, "task_key": "0_18", "team": TEAMS[18], "align": 1}
+    results = []
+    for actor in (a, c, d):
+        _, lp, _, sample = actor.select_snapshot(snap, teacher_action=action)
+        result = actor.evaluate_action_log_probs(*inputs, [sample], return_components=True)
+        assert result[1].item() == pytest.approx(lp, abs=1e-5)
+        results.append(result)
+    for x, y in zip(results[0][:3], results[2][:3], strict=True):
+        assert torch.equal(x, y)
+    for key, value in results[0][3][0].items():
+        assert torch.equal(value, results[2][3][0][key])
+    grads = torch.autograd.grad(results[1][1].sum(), (c.task_proj.weight, c.query_worker_score.weight,
+        c.query_alignment_score.weight), allow_unused=True)
+    assert grads[0] is grads[2] is None and grads[1] is not None
+    optimizer = torch.optim.AdamW(d.parameters(), lr=3e-4)
+    (-results[2][1].mean()).backward()
+    optimizer.step()
+    assert bool(torch.count_nonzero(d.query_worker_score.weight).item())
+    path = tmp_path / "worker_only.pt"
+    PPOTrainerWork3(c, create_optimizer=False).save_checkpoint(str(path))
+    PPOTrainerWork3(c, create_optimizer=False).load_checkpoint(str(path))
+    with pytest.raises(ValueError, match="注入位置"):
+        PPOTrainerWork3(d, create_optimizer=False).load_checkpoint(str(path))
+
+
 def test_capacity_efficiency_unknown_predecessor_and_prefix() -> None:
     from apal.envs.work3.scheduling_queries import SchedulingQueries, QueryStatus
     from apal.envs.work3.core_types import TaskStatus

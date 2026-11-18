@@ -518,6 +518,7 @@ class PPOTrainerWork3:
         }
         if self.actor_critic.condition_queries:
             checkpoint["query_feature_injection"] = self.actor_critic.query_feature_injection
+            checkpoint["query_injection_scope"] = self.actor_critic.query_injection_scope
         if self.optimizer is not None:
             checkpoint["optimizer_state"] = self.optimizer.state_dict()
         if self.time_head is not None:
@@ -538,6 +539,8 @@ class PPOTrainerWork3:
         if self.actor_critic.condition_queries:
             if checkpoint.get("query_feature_injection", True) is not self.actor_critic.query_feature_injection:
                 raise ValueError("检查点的查询特征注入组与Actor不匹配")
+            if checkpoint.get("query_injection_scope", "all") != self.actor_critic.query_injection_scope:
+                raise ValueError("检查点的查询注入位置与Actor不匹配")
             from apal.envs.work3.scheduling_queries import QUERY_VERSION, CONDITION_NORMALIZATION
             observed_semantics.pop("query_program_hash", None)
             # 已发布v1只有来源绑定过严；归一化未改变，允许显式补全该历史字段。

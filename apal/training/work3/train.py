@@ -45,7 +45,7 @@ from apal.envs.work3.core_types import (
 )
 from apal.envs.work3.decision_snapshot import DecisionSnapshot
 from apal.models.work3.action_fusion import compute_time_urgency_vector
-from apal.models.work3.actor_critic import ActorCriticWork3
+from apal.models.work3.actor_critic import ActorCriticWork3, QUERY_INJECTION_SCOPES
 from apal.models.work3.graph_builder import GRAPH_FEATURE_DIMS, GRAPH_FEATURE_VERSION
 from apal.models.work3.potential_shaping import PotentialRewardShaper
 from apal.models.work3.ppo_buffer import PendingTimeLabelCache, PPOTransition, RolloutBufferWork3
@@ -829,6 +829,7 @@ def run_training(
     shaping_audit: bool = False,
     query_program_path: str | Path | None = None,
     query_feature_injection: bool = True,
+    query_injection_scope: str = "all",
     objective_weights: dict[str, Any] | None = None,
     raw_data_path: str | Path | None = None,
     run_id: str | None = None,
@@ -846,6 +847,9 @@ def run_training(
     profile = build_method_profile(method_variant)
     if type(query_feature_injection) is not bool or (not profile.use_condition_queries and not query_feature_injection):
         raise ValueError("查询特征注入开关仅支持QUERY的布尔配置")
+    if (query_injection_scope not in QUERY_INJECTION_SCOPES
+            or (query_injection_scope != "all" and not (profile.use_condition_queries and query_feature_injection))):
+        raise ValueError("无效的查询注入位置")
     if (episode_manifest_path is not None or initial_checkpoint is not None) and not profile.use_condition_queries:
         raise ValueError("多实例与同结构初始化仅接受QUERY")
     if profile.use_condition_queries:
@@ -1009,6 +1013,7 @@ def run_training(
         condition_queries=profile.use_condition_queries,
         query_program_path=query_program_path,
         query_feature_injection=query_feature_injection,
+        query_injection_scope=query_injection_scope,
     ).to(torch_device)
     initialization = (load_query_initial_weights(actor_critic, initial_checkpoint)
                       if initial_checkpoint is not None else None)
@@ -1078,6 +1083,7 @@ def run_training(
         "method_profile": asdict(profile),
         "policy_input_semantics": actor_critic.input_semantics(),
         "query_feature_injection": query_feature_injection if profile.use_condition_queries else None,
+        "query_injection_scope": query_injection_scope if profile.use_condition_queries else None,
         "initialization": initialization,
         "episode_manifest_path": None if episode_manifest_path is None else str(Path(episode_manifest_path).resolve()),
         "query_program_path": None if query_program_path is None else str(Path(query_program_path)),
@@ -2899,6 +2905,7 @@ def main() -> None:
         raw_data_path=runtime_config.paths.get("raw_data"),
         query_program_path=runtime_config.paths.get("query_program"),
         query_feature_injection=runtime_config.runtime.get("query_feature_injection", True),
+        query_injection_scope=runtime_config.runtime.get("query_injection_scope", "all"),
         episode_manifest_path=runtime_config.paths.get("episode_manifest"),
         initial_checkpoint=runtime_config.paths.get("initial_checkpoint"),
     )
