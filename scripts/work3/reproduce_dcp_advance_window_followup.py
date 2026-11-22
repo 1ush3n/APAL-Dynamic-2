@@ -234,11 +234,12 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("phase", choices=("all", "e0", "e1", "e2-tests", "e2-train", "e2-eval",
                                           "e3-scan", "e3-extend", "e3-replay", "e3-replay-extension",
-                                          "e3-audit", "e3-predict", "e3-explain"))
+                                          "e3-audit", "e3-predict", "e3-explain", "e3-teams"))
     args = parser.parse_args()
     if args.phase == "all":
         failures = []
-        for phase in ("e0", "e1", "e2-tests", "e2-train", "e2-eval", "e3-extend", "e3-replay", "e3-predict", "e3-explain"):
+        for phase in ("e0", "e1", "e2-tests", "e2-train", "e2-eval", "e3-extend", "e3-replay",
+                      "e3-predict", "e3-teams", "e3-explain"):
             if ((phase == "e1" and "e0" in failures)
                     or (phase == "e2-train" and "e2-tests" in failures)
                     or (phase == "e3-predict" and any(p in failures for p in ("e2-tests", "e2-train", "e3-replay")))):

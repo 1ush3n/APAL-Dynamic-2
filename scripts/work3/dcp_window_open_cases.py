@@ -23,6 +23,7 @@ from apal.evaluation.query import evaluate_query_trajectory
 from apal.models.work3.actor_critic import ActorCriticWork3
 from apal.models.work3.ppo_trainer import PPOTrainerWork3
 from apal.training.work3.runtime_config import seed_work3_runtime
+from apal.utils.work3.objective_evaluator import evaluate_trajectory_objective
 
 from reproduce_dcp_advance_window_followup import ADVANCE, OUT, SCRATCH, checkpoint, context, forced_task
 
@@ -156,6 +157,36 @@ def time_deviation_hours(record: dict) -> float | None:
     return objective["metrics_unweighted"]["d_t"] * normalized["h0_hours"] * count
 
 
+def restore_recorded_team_counts(panel: dict, records: dict, h: dict) -> None:
+    """用冻结自然动作链复核可复用分支的换班组工序数。"""
+    terminal = {}
+    for point in panel["selected"]:
+        case = point["case"]
+        groups = records.get(f"{case}/{point['index']}", {}).get("evaluations", {})
+        for name, arms in groups.items():
+            for row in arms.values():
+                if not row["success"] or "team_changed_tasks" in row:
+                    continue
+                if row["objective"]["metrics_unweighted"]["d_w"] == 0.:
+                    row["team_changed_tasks"] = 0
+                    continue
+                if name != "C43" or row["action"] != point["natural"]:
+                    continue
+                if case not in terminal:
+                    spec = panel["scans"][case]
+                    env = create(spec, h["WEIGHTS"])
+                    for action in spec["actions"]:
+                        env.step(action)
+                    assert env._check_terminated()
+                    terminal[case] = (evaluate_trajectory_objective(env, env.weights).j_total,
+                                      list(env.state.transfer_history),
+                                      sum(t.actual_start is not None and set(t.assigned_team) != set(t.base_team)
+                                          for t in env.state.tasks.values()))
+                J, times, changed = terminal[case]
+                assert row["J"] == J and row["transfers"] == times
+                row["team_changed_tasks"] = changed
+
+
 def controller(env: AirLineEnvWork3, cycle: int) -> dict:
     detail = env.state.cycle_execution_records.get(cycle)
     if detail is None or not detail.station_first_cleared_times:
@@ -273,6 +304,10 @@ def publish(panel: dict, records: dict, predictions: dict, replay: dict) -> None
             examples.append((root_id, point, row, d43, d42))
         for continuation in ("C43", "C42"):
             group = row.get(continuation, {})
+            exit_delta = None
+            if len(group) == 3 and all(r["success"] for r in group.values()):
+                best = min((r for key, r in group.items() if key != "WAIT"), key=lambda r: r["J"])
+                exit_delta = group["WAIT"]["exit"] - best["exit"]
             for arm in ("WAIT", "DISPATCH-Policy", "DISPATCH-Tight"):
                 record = group.get(arm, {})
                 refer = group.get("WAIT", {}).get("transfers", [])
@@ -286,6 +321,7 @@ def publish(panel: dict, records: dict, predictions: dict, replay: dict) -> None
                               "root_sha256": records.get(root_id, {}).get("sha256"), "tight": point["tight"],
                               "continuation": continuation, "arm": arm, "action": json.dumps(record.get("action")),
                               "J": record.get("J"), "exit": record.get("exit"), "first_transfer_diff": first_diff,
+                              "delta_exit_wait_vs_best_J_dispatch": exit_delta,
                               "transfers": json.dumps(times), "costs": json.dumps(record.get("objective")),
                               "postpones": record.get("postpones"), "seconds": record.get("seconds"),
                               "team_changed_tasks": record.get("team_changed_tasks"),
@@ -363,6 +399,16 @@ def run(phase: str) -> None:
         records = replay["read"](branches) if branches.is_file() else {}
         if phase != "e3-replay-extension" and extension_branches.is_file():
             records.update(replay["read"](extension_branches))
+        counts_path = SCRATCH / "open_team_counts.json"
+        separate_counts = replay["read"](counts_path) if counts_path.is_file() else {}
+        for root_id, continuations in separate_counts.items():
+            if root_id not in records:
+                continue
+            for name, rows in continuations.items():
+                for arm, count in rows.items():
+                    records[root_id]["evaluations"][name][arm]["team_changed_tasks"] = count
+        if phase in ("e3-predict", "e3-teams"):
+            restore_recorded_team_counts(panel, records, h)
         if phase == "e3-scan":
             publish(panel, records, {}, replay)
             return
@@ -414,6 +460,12 @@ def run(phase: str) -> None:
                 continue
             if phase in ("e3-replay", "e3-replay-extension") and all(len(row.get(c, {})) == 3 for c in actors):
                 continue
+            if phase == "e3-teams" and (
+                not all(len(row.get(name, {})) == 3 for name in actors)
+                or not any(item["success"] and "team_changed_tasks" not in item
+                           for group in row.values() for item in group.values())
+            ):
+                continue
             seed_work3_runtime(43, deterministic=True)
             spec = panel["scans"][point["case"]]
             env = create(spec, h["WEIGHTS"])
@@ -423,6 +475,26 @@ def run(phase: str) -> None:
             identity = h["digest"](h["facts"](env))
             snap = v["select_snapshot"](actors["C43"], env)
             assert snap.advance_available
+            if phase == "e3-teams":
+                assert identity == records[root_id]["sha256"]
+                for name, actor in actors.items():
+                    cached_counts: dict[str, int] = {}
+                    for arm, item in row[name].items():
+                        if not item["success"]:
+                            continue
+                        key = json.dumps(item["action"], sort_keys=True)
+                        if "team_changed_tasks" in item:
+                            cached_counts[key] = item["team_changed_tasks"]
+                        if key not in cached_counts:
+                            trial = calculate(deepcopy(env), actor, item["action"], point["next_time"])
+                            assert trial["success"] and (trial["J"], trial["transfers"]) == (item["J"], item["transfers"])
+                            assert trial["objective"]["metrics_unweighted"] == item["objective"]["metrics_unweighted"]
+                            cached_counts[key] = trial["team_changed_tasks"]
+                        item["team_changed_tasks"] = cached_counts[key]
+                        separate_counts.setdefault(root_id, {}).setdefault(name, {})[arm] = cached_counts[key]
+                    replay["write"](counts_path, separate_counts)
+                    print(root_id, name, "换班组工序数核验完成", flush=True)
+                continue
             if phase == "e3-audit":
                 witnesses[root_id] = audit_public_trigger(env, snap, point)
                 assert h["digest"](h["facts"](env)) == identity
@@ -489,7 +561,7 @@ def run(phase: str) -> None:
                 publish(panel, records, predictions, replay)
         if phase == "e3-audit":
             replay["write"](SCRATCH / "open_public_trigger_audit.json", witnesses)
-        if phase in ("e3-explain", "e3-audit"):
+        if phase in ("e3-explain", "e3-audit", "e3-teams"):
             predictions = replay["read"](prediction_path) if prediction_path.is_file() else {}
         if phase != "e3-replay-extension":
             publish(panel, records, predictions, replay)
