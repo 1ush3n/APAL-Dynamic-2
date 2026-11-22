@@ -46,6 +46,7 @@ from apal.envs.work3.core_types import (
 from apal.envs.work3.decision_snapshot import DecisionSnapshot
 from apal.models.work3.action_fusion import compute_time_urgency_vector
 from apal.models.work3.actor_critic import ActorCriticWork3, QUERY_INJECTION_SCOPES
+from apal.models.work3.dcp_route1 import DCP_ROUTE1, LEGACY_FUSION
 from apal.models.work3.graph_builder import GRAPH_FEATURE_DIMS, GRAPH_FEATURE_VERSION
 from apal.models.work3.potential_shaping import PotentialRewardShaper
 from apal.models.work3.ppo_buffer import PendingTimeLabelCache, PPOTransition, RolloutBufferWork3
@@ -150,6 +151,7 @@ def create_work3_single_env_runtime(
     num_envs: int = 1,
     worker_torch_num_threads: int = 1,
     condition_queries: bool = False,
+    include_dcp_facts: bool = False,
     query_program_path: str | Path | None = None,
     objective_weights: dict[str, Any] | None = None,
     raw_data_path: str | Path | None = None,
@@ -173,6 +175,7 @@ def create_work3_single_env_runtime(
         worker_torch_num_threads=worker_torch_num_threads,
         start_method="spawn",
         condition_queries=condition_queries,
+        include_dcp_facts=include_dcp_facts,
         query_program_path=query_program_path,
         seed=seed,
     )
@@ -265,7 +268,7 @@ def _module_fingerprint(modules: dict[str, torch.nn.Module | None]) -> str:
 
 
 def load_query_initial_weights(actor: ActorCriticWork3, path: str | Path) -> dict[str, Any]:
-    """严格继承同结构QUERY权重；本入口不读取源优化器动量。"""
+    """严格继承QUERY权重，路线一显式迁移经核验的共享参数。"""
     from apal.models.work3.ppo_trainer import PPOTrainerWork3
     from apal.runtime import legacy_pickle
 
@@ -276,9 +279,33 @@ def load_query_initial_weights(actor: ActorCriticWork3, path: str | Path) -> dic
     metadata = dict(checkpoint.get("run_metadata", {}))
     if metadata.get("method_variant", "QUERY") != "QUERY":
         raise ValueError("初始化检查点profile不是QUERY")
-    PPOTrainerWork3(actor, device=next(actor.parameters()).device, create_optimizer=False).load_checkpoint(str(source))
+    device = next(actor.parameters()).device
+    migration = None
+    hierarchy = checkpoint.get("policy_input_semantics", {}).get("hierarchy_version")
+    if actor.state_fusion == DCP_ROUTE1 and hierarchy == "work3_role_sums_v1":
+        if checkpoint.get("query_program_source") != actor.query_program.fingerprint:
+            raise ValueError("路线一共享初始化需要同一查询程序")
+        with torch.random.fork_rng(devices=[]):
+            legacy_actor = ActorCriticWork3(condition_queries=True, query_injection_scope="worker")
+        PPOTrainerWork3(legacy_actor, device="cpu", create_optimizer=False).load_checkpoint_payload(checkpoint)
+        old, new = legacy_actor.state_dict(), actor.state_dict()
+        shared = sorted(old.keys() & new.keys())
+        initialized = sorted(new.keys() - old.keys())
+        retired = sorted(old.keys() - new.keys())
+        if (not initialized or not retired
+                or any(old[key].shape != new[key].shape for key in shared)
+                or any(not key.startswith("graph_encoder.dcp_route1.") for key in initialized)
+                or any(not key.startswith(("graph_encoder.station_summary_mlp.",
+                                           "graph_encoder.aircraft_role_mlp.",
+                                           "graph_encoder.line_fusion_mlp.")) for key in retired)):
+            raise ValueError("路线一共享参数或退役模块不符合迁移合同")
+        actor.load_state_dict({**new, **{key: old[key] for key in shared}}, strict=True)
+        migration = {"shared": shared, "initialized": initialized, "retired": retired}
+    else:
+        PPOTrainerWork3(actor, device=device, create_optimizer=False).load_checkpoint_payload(checkpoint)
     return {"path": str(source), "sha256": _file_fingerprint(source),
             "stage": metadata.get("stage", "ppo"), "optimizer_restored": False,
+            **({"state_fusion_migration": migration} if migration is not None else {}),
             "actor_fingerprint": _module_fingerprint({"actor_critic": actor})}
 
 
@@ -830,6 +857,7 @@ def run_training(
     query_program_path: str | Path | None = None,
     query_feature_injection: bool = True,
     query_injection_scope: str = "all",
+    state_fusion: str = LEGACY_FUSION,
     objective_weights: dict[str, Any] | None = None,
     raw_data_path: str | Path | None = None,
     run_id: str | None = None,
@@ -996,6 +1024,7 @@ def run_training(
         num_envs=num_envs,
         worker_torch_num_threads=env_num_threads,
         condition_queries=profile.use_condition_queries,
+        include_dcp_facts=state_fusion == DCP_ROUTE1,
         query_program_path=query_program_path,
         objective_weights=objective_weights,
         raw_data_path=first_instance.get("raw_data", raw_data_path),
@@ -1014,6 +1043,7 @@ def run_training(
         query_program_path=query_program_path,
         query_feature_injection=query_feature_injection,
         query_injection_scope=query_injection_scope,
+        state_fusion=state_fusion,
     ).to(torch_device)
     initialization = (load_query_initial_weights(actor_critic, initial_checkpoint)
                       if initial_checkpoint is not None else None)
@@ -2906,6 +2936,7 @@ def main() -> None:
         query_program_path=runtime_config.paths.get("query_program"),
         query_feature_injection=runtime_config.runtime.get("query_feature_injection", True),
         query_injection_scope=runtime_config.runtime.get("query_injection_scope", "all"),
+        state_fusion=runtime_config.runtime.get("state_fusion", LEGACY_FUSION),
         episode_manifest_path=runtime_config.paths.get("episode_manifest"),
         initial_checkpoint=runtime_config.paths.get("initial_checkpoint"),
     )

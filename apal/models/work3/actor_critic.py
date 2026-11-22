@@ -55,6 +55,9 @@ from apal.envs.work3.environment import AirLineEnvWork3
 from apal.envs.work3.scheduling_queries import CONDITION_DIM, CONDITION_LAYOUT, CONDITION_NORMALIZATION, METHOD_ID, QUERY_VERSION, QueryStatus, ScheduleCondition
 from apal.envs.work3.query_program import load_condition_program
 from apal.models.work3.action_fusion import TimeContextFusion, compute_time_urgency_vector
+from apal.models.work3.dcp_route1 import (
+    DCP_FACT_VERSION, DCP_HIERARCHY_VERSION, DCP_ROUTE1, LEGACY_FUSION, DCPRoute1,
+)
 from apal.models.hb_gat_pn import FeatureEmbedder, HeteroGATEncoder
 from apal.models.work3.graph_builder import (
     GRAPH_FEATURE_DIMS,
@@ -103,6 +106,7 @@ class Work3GraphEncoder(nn.Module):
             nn.LayerNorm(hidden_dim),
             nn.LeakyReLU(negative_slope=0.1),
         )
+        self.dcp_route1: DCPRoute1 | None = None
         self.station_summary_mlp = nn.Sequential(
             nn.Linear(hidden_dim * (5 if condition_queries else 4), hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -123,6 +127,12 @@ class Work3GraphEncoder(nn.Module):
             nn.LayerNorm(hidden_dim),
             nn.LeakyReLU(negative_slope=0.1),
         )
+
+    def enable_dcp_route1(self, hidden_dim: int) -> None:
+        """退役旧融合，并隔离新层初始化的随机流。"""
+        del self.station_summary_mlp, self.aircraft_role_mlp, self.line_fusion_mlp
+        with torch.random.fork_rng(devices=[]):
+            self.dcp_route1 = DCPRoute1(hidden_dim)
 
     def forward(
         self,
@@ -200,6 +210,12 @@ class Work3GraphEncoder(nn.Module):
             dim=-1,
         )
         base_context = self.context_projection(pooled).squeeze(0)
+        if self.dcp_route1 is not None:
+            if getattr(graph, "dcp_fact_version", None) != DCP_FACT_VERSION:
+                raise ValueError("路线一图快照缺少兼容的双轨原始事实")
+            tasks, workers, hierarchy = self.dcp_route1(encoded, graph.dcp_facts, graph.role_task_facts)
+            context = self._add_recent_events(base_context + hierarchy["line"], graph)
+            return (context, tasks, workers, hierarchy) if return_hierarchical else (context, tasks, workers)
 
         # 分层语义聚合 (R04, Problem 06 / U21)
         ac_curr_indices = getattr(graph, "_ac_current_task_indices", getattr(graph, "ac_current_task_indices", None))
@@ -275,15 +291,7 @@ class Work3GraphEncoder(nn.Module):
             encoded["skill"].mean(dim=0, keepdim=True),
         ], dim=-1)
         line_emb = self.line_fusion_mlp(line_input).squeeze(0)
-        context = base_context + line_emb
-
-        # 动态演化与最近事实摘要融合 (Problem 05 / U19, U20)
-        recent_summary = getattr(graph, "_recent_events_summary", getattr(graph, "recent_events_summary", None))
-        if recent_summary is not None:
-            recent_dev = recent_summary.to(dtype=context.dtype, device=device)
-            if recent_dev.ndim == 1:
-                recent_dev = recent_dev.unsqueeze(0)
-            context = context + self.recent_events_mlp(recent_dev).squeeze(0)
+        context = self._add_recent_events(base_context + line_emb, graph)
 
         if return_hierarchical:
             hier_dict = {
@@ -295,6 +303,15 @@ class Work3GraphEncoder(nn.Module):
             }
             return context, encoded["task"], encoded["worker"], hier_dict
         return context, encoded["task"], encoded["worker"]
+
+    def _add_recent_events(self, context: torch.Tensor, graph: HeteroData) -> torch.Tensor:
+        recent = getattr(graph, "_recent_events_summary", getattr(graph, "recent_events_summary", None))
+        if recent is None:
+            return context
+        recent = recent.to(context)
+        if recent.ndim == 1:
+            recent = recent.unsqueeze(0)
+        return context + self.recent_events_mlp(recent).squeeze(0)
 
 
 def extract_candidate_task_features(
@@ -462,6 +479,7 @@ class ActorCriticWork3(nn.Module):
         query_program_path: str | Path | None = None,
         query_feature_injection: bool = True,
         query_injection_scope: str = "all",
+        state_fusion: str = LEGACY_FUSION,
     ) -> None:
         super().__init__()
         self.state_dim = state_dim
@@ -476,6 +494,14 @@ class ActorCriticWork3(nn.Module):
                 or (query_injection_scope != "all" and not (condition_queries and query_feature_injection))):
             raise ValueError("无效的查询注入位置")
         self.query_injection_scope = query_injection_scope
+        if state_fusion not in (LEGACY_FUSION, DCP_ROUTE1):
+            raise ValueError("未知的工作三状态融合")
+        if state_fusion == DCP_ROUTE1 and not (
+            condition_queries and query_feature_injection and query_injection_scope == "worker"
+            and hidden_dim == 64 and state_dim == 32
+        ):
+            raise ValueError("路线一需要C43的32维状态、64维隐层和QUERY选人注入")
+        self.state_fusion = state_fusion
         self.query_program = load_condition_program(None if query_program_path is None else Path(query_program_path)) if condition_queries else None
 
         # 图骨干；encoder 保留为旧32维接口的补充状态分支和旧检查点兼容层。
@@ -550,6 +576,8 @@ class ActorCriticWork3(nn.Module):
             nn.LeakyReLU(negative_slope=0.1),
             nn.Linear(hidden_dim, 2),  # 0: 对齐 α=0, 1: 对齐 α=1
         )
+        if state_fusion == DCP_ROUTE1:
+            self.graph_encoder.enable_dcp_route1(hidden_dim)
 
     def _get_graph_builder(self, env: AirLineEnvWork3) -> MultiAircraftGraphBuilder:
         """按环境基准实例缓存图构造器，动态节点特征仍每步重建。"""
@@ -565,7 +593,9 @@ class ActorCriticWork3(nn.Module):
 
     def build_graph_snapshot(self, env: AirLineEnvWork3) -> HeteroData:
         """构造可保存的当前图快照，避免PPO重放读取变化后的现场状态。"""
-        graph = self._get_graph_builder(env).build_graph(env, include_role_facts=self.condition_queries)
+        graph = self._get_graph_builder(env).build_graph(
+            env, include_role_facts=self.condition_queries, include_dcp_facts=self.state_fusion == DCP_ROUTE1,
+        )
         return graph.clone()
 
     def _encode_state_components(
@@ -582,6 +612,8 @@ class ActorCriticWork3(nn.Module):
         worker_nodes: torch.Tensor | None = None
         hier_dict: dict[str, torch.Tensor] | None = None
         if graph_data is None or not self.graph_policy_enabled:
+            if self.state_fusion == DCP_ROUTE1:
+                raise ValueError("路线一需要独立的版本化图快照")
             context = legacy_context
         else:
             graph_context, task_nodes, worker_nodes, hier_dict = self.graph_encoder(
@@ -613,7 +645,7 @@ class ActorCriticWork3(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """编码状态，图快照存在时输出图增强的价值与策略上下文。"""
         if state_feat.ndim == 2:
-            if graph_data is not None:
+            if graph_data is not None or self.state_fusion == DCP_ROUTE1:
                 raise ValueError("批量状态请通过 evaluate_action_log_probs 传入图快照列表")
             z = self.encoder(state_feat)
             v = self.critic(z).squeeze(-1)
@@ -632,7 +664,9 @@ class ActorCriticWork3(nn.Module):
             return {"method_id": "historical_time_v3"}
         return {"method_id": METHOD_ID, "query_version": QUERY_VERSION,
                 "condition_layout": CONDITION_LAYOUT, "state_version": "work3_facts32_v1",
-                "hierarchy_version": "work3_role_sums_v1",
+                "hierarchy_version": (DCP_HIERARCHY_VERSION if self.state_fusion == DCP_ROUTE1
+                                      else "work3_role_sums_v1"),
+                **({"graph_fact_version": DCP_FACT_VERSION} if self.state_fusion == DCP_ROUTE1 else {}),
                 "role_fact_layout": ("task_count", "standard_work_h0", "skill_0_demand", "skill_1_demand",
                                      "skill_2_demand", "skill_3_demand", "skill_4_demand"),
                 "condition_normalization": CONDITION_NORMALIZATION}
@@ -902,6 +936,7 @@ class ActorCriticWork3(nn.Module):
             allow_postpone=allow_postpone,
             condition_queries=self.condition_queries,
             query_program=self.query_program,
+            include_dcp_facts=self.state_fusion == DCP_ROUTE1,
         )
 
     def _candidate_embeddings(

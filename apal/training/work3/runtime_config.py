@@ -211,6 +211,14 @@ def validate_work3_runtime_config(config: DictConfig) -> None:
         if (not query_method or scope not in QUERY_INJECTION_SCOPES
                 or (scope != "all" and not config.runtime.get("query_feature_injection", True))):
             raise ValueError("无效的runtime.query_injection_scope")
+    from apal.models.work3.dcp_route1 import DCP_ROUTE1, LEGACY_FUSION
+    state_fusion = config.runtime.get("state_fusion", LEGACY_FUSION)
+    if (state_fusion not in (LEGACY_FUSION, DCP_ROUTE1)
+            or (state_fusion == DCP_ROUTE1 and (
+                not query_method or not config.runtime.get("query_feature_injection", True)
+                or config.runtime.get("query_injection_scope") != "worker"
+            ))):
+        raise ValueError("runtime.state_fusion为路线一时必须使用QUERY选人注入")
     if not query_method:
         validate_time_head_initialization(str(config.runtime.time_head_initialization),
                                          OmegaConf.select(config, "paths.time_head_checkpoint"))

@@ -154,7 +154,8 @@ def main() -> None:
     torch.set_num_threads(config.runtime.main_num_threads)
     actor = ActorCriticWork3(condition_queries=True, query_program_path=config.paths.get("query_program"),
         query_feature_injection=config.runtime.get("query_feature_injection", True),
-        query_injection_scope=config.runtime.get("query_injection_scope", "all")).to(config.runtime.device)
+        query_injection_scope=config.runtime.get("query_injection_scope", "all"),
+        state_fusion=config.runtime.get("state_fusion", "legacy")).to(config.runtime.device)
     PPOTrainerWork3(actor, device=config.runtime.device, create_optimizer=False).load_checkpoint(str(args.checkpoint))
     weights = ObjectiveWeights(**OmegaConf.to_container(config.objective, resolve=True))
     scenario = None

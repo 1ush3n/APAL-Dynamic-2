@@ -425,6 +425,7 @@ def _worker_main(
                         allow_postpone=bool(request.get("allow_postpone", True)),
                         condition_queries=condition_queries,
                         query_program=request.get("query_program"),
+                        include_dcp_facts=bool(request.get("include_dcp_facts", False)),
                     )
                 elif command == "step":
                     action = request.get("action")
@@ -515,6 +516,7 @@ class Work3VectorEnv:
         request_timeout_seconds: float = 300.0,
         seed: int | None = None,
         condition_queries: bool = False,
+        include_dcp_facts: bool = False,
         query_program_path: str | Path | None = None,
     ) -> None:
         if type(num_envs) is not int or num_envs < 1:
@@ -529,6 +531,7 @@ class Work3VectorEnv:
             raise ValueError("worker超时必须为正数")
         self._num_envs = num_envs
         self.condition_queries = condition_queries
+        self.include_dcp_facts = include_dcp_facts
         self.query_program = load_condition_program(None if query_program_path is None else Path(query_program_path)) if condition_queries else None
         self._request_id = 0
         self._closed = False
@@ -961,6 +964,7 @@ class Work3VectorEnv:
                         "episode_index": self._episode_indices[worker_id],
                         "allow_postpone": allow_postpone,
                         "condition_queries": self.condition_queries,
+                        "include_dcp_facts": self.include_dcp_facts,
                         "query_program": self.query_program,
                     },
                 )
@@ -981,6 +985,7 @@ class Work3VectorEnv:
                         "episode_index": self._episode_indices[worker_id],
                         "allow_postpone": allow_postpone,
                         "condition_queries": self.condition_queries,
+                        "include_dcp_facts": self.include_dcp_facts,
                         "query_program": self.query_program,
                     },
                 )

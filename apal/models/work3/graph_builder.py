@@ -26,6 +26,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
+from collections.abc import Collection
 from typing import Any
 
 import numpy as np
@@ -38,6 +39,9 @@ from apal.envs.work3.core_types import (
     TaskStatus,
 )
 from apal.envs.work3.environment import AirLineEnvWork3
+from apal.models.work3.dcp_route1 import (
+    ACTIVE, DCP_FACT_VERSION, gap_features, known_schedule, precedence_features, valid_interval,
+)
 from apal.utils.resource_graph import (
     SkillHubTopology,
     apply_resource_graph,
@@ -342,7 +346,10 @@ class MultiAircraftGraphBuilder:
         self.base_task_x_np = self.base_task_x.numpy()
         self.base_worker_x_np = self.base_worker_x.numpy()
 
-    def build_graph(self, env: AirLineEnvWork3, *, include_role_facts: bool = False) -> HeteroData:
+    def build_graph(
+        self, env: AirLineEnvWork3, *, include_role_facts: bool = False,
+        include_dcp_facts: bool = False, stay_keys: Collection[str] | None = None,
+    ) -> HeteroData:
         """从当前仿真环境状态构建完整的 PyG HeteroData 异构图。"""
         state: MultiAircraftState = env.state
         current_time = float(state.current_time)
@@ -350,7 +357,8 @@ class MultiAircraftGraphBuilder:
 
         # 1. 刷新 Task 特征 (使用 NumPy 极速批量更新)
         task_x_np = self.base_task_x_np.copy()
-        role_facts = np.zeros((self.num_tasks, 7), dtype=np.float32) if include_role_facts else None
+        role_facts = (np.zeros((self.num_tasks, 7), dtype=np.float32)
+                      if include_role_facts or include_dcp_facts else None)
         assigned_ts_src: list[int] = []
         assigned_ts_dst: list[int] = []
         done_by_src: list[int] = []
@@ -381,11 +389,52 @@ class MultiAircraftGraphBuilder:
         ] + [state.get_aircraft_at_station(s - 1) for s in range(1, 5)]
 
         h0 = self.h0
+        if include_dcp_facts:
+            if state.num_stations != 5 or self.config.num_skill_types != 5:
+                raise ValueError("路线一要求五个物理站位和五类技能")
+            if stay_keys is None:
+                stay_keys = {task.task_key for task, masks in env.get_action_candidates_with_masks()
+                             if masks[0]}
+            windows = np.full((self.num_tasks, 2), np.nan)
+            release = np.full(self.num_tasks, np.nan)
+            task_stage = np.zeros(self.num_tasks, dtype=np.int64)
+            task_role = np.full(self.num_tasks, -1, dtype=np.int64)
+            task_remaining = np.zeros(self.num_tasks, dtype=np.float32)
+            aircraft_roles = np.full((state.num_aircraft, 5), -1, dtype=np.int64)
+            cycle_aircraft = np.array([[k if k is not None else -1 for k in stations]
+                                       for stations in (curr_ac_id, next_ac_id)], dtype=np.int64)
+            for k, aircraft in state.aircraft.items():
+                if not aircraft.is_completed:
+                    for s in range(max(0, aircraft.current_station), 5):
+                        aircraft_roles[k, s] = (
+                            0 if k == curr_ac_id[s] else 1 if k == next_ac_id[s] else 2
+                        )
+            readiness = np.zeros((2, 5, 8), dtype=np.float32)
+            readiness[:, :, 0] = cycle_aircraft >= 0
+            readiness[0, :, 1] = 1
+            readiness[1, :, 7] = readiness[1, :, 0]
+            if env.transfer_policy == "nominal_anchored_v1":
+                # 当前模式中名义节拍才构成放行下界。
+                readiness[:, :, 4] = np.maximum(
+                    0, np.arange(state.current_cycle, state.current_cycle + 2) * h0 - current_time,
+                )[:, None] / h0
+                readiness[:, :, 5] = 1
+            worker_links: set[tuple[int, int]] = set()
+            resource_edges: dict[tuple[int, int], list[float]] = {}
+            availability = np.ones(self.num_workers, dtype=np.float32)
+
         station_scale = float(max(1, state.num_stations))
         for idx, key in enumerate(self.task_keys):
             t_rt: TaskRuntimeState | None = state.tasks.get(key)
             if t_rt is None:
                 continue
+            if include_dcp_facts and t_rt.is_physical:
+                start, end = known_schedule(t_rt)
+                if start is not None:
+                    windows[idx, 0] = start
+                if end is not None:
+                    windows[idx, 1] = end
+                release[idx] = max(current_time, t_rt.material_ready_time)
 
             if t_rt.base_team != self.baseline_teams[idx]:
                 changed_baseline_task_indices.append(idx)
@@ -535,6 +584,32 @@ class MultiAircraftGraphBuilder:
                             - current_time,
                         )
                     station_remain_workload[st] += remaining_work
+                    if include_dcp_facts:
+                        task_stage[idx] = ac_id * 5 + st
+                        role = aircraft_roles[ac_id, st]
+                        task_role[idx] = role
+                        task_remaining[idx] = remaining_work / h0
+                        if role == 0 and t_rt.status != TaskStatus.POSTPONED:
+                            readiness[0, st, 1] = 0
+                            if t_rt.status in ACTIVE and t_rt.committed and end is not None:
+                                readiness[0, st, 3] = max(
+                                    readiness[0, st, 3], (end - current_time) / h0,
+                                )
+                                readiness[0, st, 6] = 1
+                            else:
+                                readiness[0, st, 2] = 1
+                        elif role == 1:
+                            readiness[1, st, 2] = 1
+                            # 已知物料释放只提供下界，人员及开完工仍未知。
+                            readiness[1, st, 3] = max(
+                                readiness[1, st, 3], wait_time / h0,
+                            )
+                        if stay_keys is not None and key in stay_keys:
+                            worker_links.update(
+                                (idx, self.worker_id_to_idx[w])
+                                for w in env.valid_team_completion_workers(t_rt, ())
+                                if w in self.worker_id_to_idx
+                            )
 
                     # 分层角色划分：当前在场飞机、下一脉动进入飞机及已后移任务、更后周期飞机 (R04)
                     if curr_ac_id[st] is not None and t_rt.aircraft_id == curr_ac_id[st]:
@@ -586,6 +661,26 @@ class MultiAircraftGraphBuilder:
                         continue
                     valid_intervals.append(iv)
                 valid_intervals.sort(key=lambda item: item.start)
+                if include_dcp_facts:
+                    intervals = sorted({
+                        iv for iv in valid_intervals
+                        if (iv_task := state.tasks.get(iv.task_key)) is not None
+                        and iv_task.is_physical and iv.task_key in self.task_key_to_idx
+                        and valid_interval(iv, iv_task, w_id, env.tolerance)
+                    }, key=lambda iv: (iv.start, iv.end, iv.task_key))
+                    cursor = current_time
+                    horizon = current_time + h0
+                    occupied = 0.0
+                    for iv in intervals:
+                        worker_links.add((self.task_key_to_idx[iv.task_key], w_idx))
+                        occupied += max(0, min(horizon, iv.end) - max(cursor, iv.start))
+                        cursor = max(cursor, min(horizon, iv.end))
+                    availability[w_idx] = max(0.0, 1.0 - occupied / h0)
+                    for earlier, later in zip(intervals, intervals[1:]):
+                        if earlier.task_key != later.task_key:
+                            pair = (self.task_key_to_idx[earlier.task_key],
+                                    self.task_key_to_idx[later.task_key])
+                            resource_edges.setdefault(pair, []).append((later.start - earlier.end) / h0)
 
                 is_free = True
                 wait_w = 0.0
@@ -711,6 +806,51 @@ class MultiAircraftGraphBuilder:
         ]
         if role_facts is not None:
             data.role_task_facts = torch.from_numpy(role_facts)
+        if include_dcp_facts:
+            # 多工人支持同一方向时合为一条边，保留最紧间隙与支持人数。
+            src, dst = self.precedence_edge_index.numpy()
+            physical = (self.base_task_x_np[src, 14] > 0) & (self.base_task_x_np[dst, 14] > 0)
+            precedence = self.precedence_edge_index[:, physical]
+            attrs = precedence_features(precedence, windows, release, h0)
+            pairs = sorted(resource_edges)
+            if pairs:
+                resource_index = torch.tensor(pairs, dtype=torch.long).T
+                resource_attrs = torch.tensor([
+                    gap_features(min(resource_edges[pair]), actual=True, resource_support=len(resource_edges[pair]))
+                    for pair in pairs
+                ], dtype=torch.float32)
+                precedence = torch.cat((precedence, resource_index), dim=1)
+                attrs = torch.cat((attrs, resource_attrs))
+            worker_edges = (torch.tensor(sorted(worker_links), dtype=torch.long).T.contiguous()
+                            if worker_links else torch.empty((2, 0), dtype=torch.long))
+            station_membership = np.zeros((5, self.num_workers), dtype=np.float32)
+            for s in range(5):
+                for w_id in state.station_worker_bindings.get(s, ()):
+                    if w_id in self.worker_id_to_idx:
+                        station_membership[s, self.worker_id_to_idx[w_id]] = 1
+            if (station_membership.sum(axis=0) > 1).any():
+                raise ValueError("路线一要求工人固定绑定到一个物理站")
+            memberships = np.zeros((6, 5, self.num_workers), dtype=np.float32)
+            memberships[:5] = station_membership[:, None, :] * worker_x_np[None, :, 1:6].transpose(0, 2, 1)
+            data.dcp_fact_version = DCP_FACT_VERSION
+            data.dcp_facts = {
+                "edge_index": precedence,
+                "edge_attr": attrs,
+                "worker_edges": worker_edges,
+                "task_stage": torch.from_numpy(task_stage),
+                "task_role": torch.from_numpy(task_role),
+                "task_remaining": torch.from_numpy(task_remaining),
+                "aircraft_roles": torch.from_numpy(aircraft_roles),
+                "cycle_aircraft": torch.from_numpy(cycle_aircraft),
+                "readiness": torch.from_numpy(readiness),
+                "worker_stations": torch.from_numpy(station_membership),
+                "worker_availability": torch.from_numpy(availability),
+                "pool_membership": torch.from_numpy(memberships),
+                "line_facts": torch.tensor([
+                    cycle_elapsed / h0, state.current_cycle / max(1, state.num_aircraft + 4),
+                    sum(ac.is_completed for ac in state.aircraft.values()) / max(1, state.num_aircraft),
+                ], dtype=torch.float32),
+            }
         data._ac_next_task_indices = [
             torch.tensor(ac_next_task_indices[k], dtype=torch.long)
             for k in range(state.num_aircraft)

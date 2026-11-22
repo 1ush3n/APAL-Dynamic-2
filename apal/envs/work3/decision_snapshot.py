@@ -269,6 +269,7 @@ def build_decision_snapshot(
     allow_postpone: bool = True,
     condition_queries: bool = False,
     query_program: ConditionProgram | None = None,
+    include_dcp_facts: bool = False,
 ) -> DecisionSnapshot:
     """由CPU环境进程或兼容入口构造一致的策略决策快照。"""
     from apal.models.work3.actor_critic import extract_candidate_task_features
@@ -333,7 +334,11 @@ def build_decision_snapshot(
         episode_index=int(episode_index),
         state_features=state_features,
         time_features=time_features,
-        graph_snapshot=graph_builder.build_graph(env, include_role_facts=condition_queries),
+        graph_snapshot=graph_builder.build_graph(
+            env, include_role_facts=condition_queries, include_dcp_facts=include_dcp_facts,
+            stay_keys=frozenset(task.task_key for task, mask in zip(candidates, branch_masks, strict=True) if mask[0])
+            if include_dcp_facts else None,
+        ),
         candidate_task_keys=candidate_keys,
         candidate_task_features=extract_candidate_task_features(env.state, candidates),
         branch_masks=branch_masks,

@@ -534,6 +534,12 @@ class PPOTrainerWork3:
     def load_checkpoint(self, path: str) -> None:
         """加载模型/优化器权重；此操作不恢复环境和采样状态，不能精确续训。"""
         checkpoint = torch.load(path, map_location=self.device, weights_only=False, pickle_module=legacy_pickle)
+        self.load_checkpoint_payload(checkpoint)
+
+    def load_checkpoint_payload(self, checkpoint: dict[str, Any]) -> None:
+        """校验输入语义并严格载入已经反序列化的检查点。"""
+        from apal.models.work3.dcp_route1 import DCP_ROUTE1
+
         expected_semantics = self.actor_critic.input_semantics()
         observed_semantics = dict(checkpoint.get("policy_input_semantics", {"method_id": "historical_time_v3"}))
         if self.actor_critic.condition_queries:
@@ -546,6 +552,9 @@ class PPOTrainerWork3:
             # 已发布v1只有来源绑定过严；归一化未改变，允许显式补全该历史字段。
             if observed_semantics.get("query_version") == QUERY_VERSION:
                 observed_semantics.setdefault("condition_normalization", CONDITION_NORMALIZATION)
+            if (self.actor_critic.state_fusion == DCP_ROUTE1
+                    and checkpoint.get("query_program_source") != self.actor_critic.query_program.fingerprint):
+                raise ValueError("路线一检查点的查询程序指纹不匹配")
         if observed_semantics != expected_semantics:
             raise ValueError("检查点输入语义不匹配；仅允许显式骨干热启动")
         validate_checkpoint_graph_feature_schema(checkpoint)
