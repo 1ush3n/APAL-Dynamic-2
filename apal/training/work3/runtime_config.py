@@ -213,6 +213,15 @@ def validate_work3_runtime_config(config: DictConfig) -> None:
             raise ValueError("无效的runtime.query_injection_scope")
     from apal.models.work3.dcp_route1 import DCP_ROUTE1, LEGACY_FUSION
     state_fusion = config.runtime.get("state_fusion", LEGACY_FUSION)
+    window_gate_mode = config.runtime.get("window_gate_mode", "none")
+    if window_gate_mode not in ("none", "shared_summary") or (
+        window_gate_mode == "shared_summary" and (
+            state_fusion != LEGACY_FUSION or not query_method
+            or config.runtime.get("query_injection_scope") != "worker"
+            or not config.runtime.get("query_feature_injection", True)
+        )
+    ):
+        raise ValueError("runtime.window_gate_mode要求原融合与QUERY选人注入")
     if (state_fusion not in (LEGACY_FUSION, DCP_ROUTE1)
             or (state_fusion == DCP_ROUTE1 and (
                 not query_method or not config.runtime.get("query_feature_injection", True)

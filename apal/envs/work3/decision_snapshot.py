@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from apal.envs.work3.environment import AirLineEnvWork3
     from apal.envs.work3.scheduling_queries import CompletionTable
     from apal.envs.work3.query_program import ConditionProgram
+    from apal.envs.work3.scheduling_queries import ScheduleCondition
+    from apal.envs.work3.window_summary import WindowSummary
     from apal.models.work3.graph_builder import MultiAircraftGraphBuilder
 
 
@@ -99,6 +101,8 @@ class DecisionSnapshot:
     query_tables: tuple[CompletionTable, ...] = ()
     query_version: str | None = None
     query_program_hashes: tuple[str, ...] = ()
+    window_summary: WindowSummary | None = None
+    window_query_conditions: tuple[ScheduleCondition, ...] = ()
 
     def __post_init__(self) -> None:
         # 输入形状：[32]、[2/7/12]、[N, 8]；快照拥有独立CPU副本。
@@ -270,6 +274,7 @@ def build_decision_snapshot(
     condition_queries: bool = False,
     query_program: ConditionProgram | None = None,
     include_dcp_facts: bool = False,
+    include_window_summary: bool = False,
 ) -> DecisionSnapshot:
     """由CPU环境进程或兼容入口构造一致的策略决策快照。"""
     from apal.models.work3.actor_critic import extract_candidate_task_features
@@ -317,6 +322,8 @@ def build_decision_snapshot(
     query_tables = ()
     query_version = None
     program_hashes = ()
+    window_summary = None
+    window_query_conditions = ()
     if condition_queries:
         from apal.envs.work3.scheduling_queries import QUERY_VERSION
         from apal.envs.work3.query_program import load_condition_program
@@ -328,6 +335,13 @@ def build_decision_snapshot(
         estimated_cmax = None
         state_features = extract_compact_state_features(env.state, None)
         time_features = torch.zeros(2)
+    if include_window_summary:
+        from apal.envs.work3.window_summary import collect_summary
+
+        if not condition_queries:
+            raise ValueError("窗口摘要要求已有QUERY条件")
+        window_query_conditions = tuple(table.best() for table in query_tables)
+        window_summary = collect_summary(env, tuple(contexts), branch_masks, window_query_conditions)
     return DecisionSnapshot(
         worker_id=int(worker_id),
         episode_id=int(episode_id),
@@ -366,4 +380,6 @@ def build_decision_snapshot(
         query_tables=query_tables,
         query_version=query_version,
         query_program_hashes=program_hashes,
+        window_summary=window_summary,
+        window_query_conditions=window_query_conditions,
     )

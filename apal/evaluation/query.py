@@ -155,7 +155,8 @@ def main() -> None:
     actor = ActorCriticWork3(condition_queries=True, query_program_path=config.paths.get("query_program"),
         query_feature_injection=config.runtime.get("query_feature_injection", True),
         query_injection_scope=config.runtime.get("query_injection_scope", "all"),
-        state_fusion=config.runtime.get("state_fusion", "legacy")).to(config.runtime.device)
+        state_fusion=config.runtime.get("state_fusion", "legacy"),
+        window_gate_mode=config.runtime.get("window_gate_mode", "none")).to(config.runtime.device)
     PPOTrainerWork3(actor, device=config.runtime.device, create_optimizer=False).load_checkpoint(str(args.checkpoint))
     weights = ObjectiveWeights(**OmegaConf.to_container(config.objective, resolve=True))
     scenario = None

@@ -480,6 +480,7 @@ class ActorCriticWork3(nn.Module):
         query_feature_injection: bool = True,
         query_injection_scope: str = "all",
         state_fusion: str = LEGACY_FUSION,
+        window_gate_mode: str = "none",
     ) -> None:
         super().__init__()
         self.state_dim = state_dim
@@ -502,6 +503,13 @@ class ActorCriticWork3(nn.Module):
         ):
             raise ValueError("路线一需要C43的32维状态、64维隐层和QUERY选人注入")
         self.state_fusion = state_fusion
+        if window_gate_mode not in ("none", "shared_summary") or (
+            window_gate_mode == "shared_summary" and not (
+                condition_queries and query_injection_scope == "worker" and state_fusion == LEGACY_FUSION
+            )
+        ):
+            raise ValueError("窗口摘要要求原融合与QUERY选人注入")
+        self.window_gate_mode = window_gate_mode
         self.query_program = load_condition_program(None if query_program_path is None else Path(query_program_path)) if condition_queries else None
 
         # 图骨干；encoder 保留为旧32维接口的补充状态分支和旧检查点兼容层。
@@ -578,6 +586,12 @@ class ActorCriticWork3(nn.Module):
         )
         if state_fusion == DCP_ROUTE1:
             self.graph_encoder.enable_dcp_route1(hidden_dim)
+        if window_gate_mode == "shared_summary":
+            with torch.random.fork_rng(devices=[]):
+                self.window_task = nn.Linear(7, hidden_dim, bias=False)
+                self.window_advance = nn.Linear(8, hidden_dim, bias=False)
+            nn.init.zeros_(self.window_task.weight)
+            nn.init.zeros_(self.window_advance.weight)
 
     def _get_graph_builder(self, env: AirLineEnvWork3) -> MultiAircraftGraphBuilder:
         """按环境基准实例缓存图构造器，动态节点特征仍每步重建。"""
@@ -663,6 +677,8 @@ class ActorCriticWork3(nn.Module):
         if not self.condition_queries:
             return {"method_id": "historical_time_v3"}
         return {"method_id": METHOD_ID, "query_version": QUERY_VERSION,
+                **({"window_gate_mode": self.window_gate_mode, "window_summary_version": 1}
+                   if self.window_gate_mode != "none" else {}),
                 "condition_layout": CONDITION_LAYOUT, "state_version": "work3_facts32_v1",
                 "hierarchy_version": (DCP_HIERARCHY_VERSION if self.state_fusion == DCP_ROUTE1
                                       else "work3_role_sums_v1"),
@@ -785,6 +801,21 @@ class ActorCriticWork3(nn.Module):
         """复用既有分支头产生推进门控，保持旧Actor检查点可加载。"""
         zero_task = torch.zeros(self.hidden_dim, dtype=context.dtype, device=context.device)
         return self.branch_head(torch.cat([context, zero_task], dim=-1))
+
+    def _window_context(self, context: torch.Tensor, row: torch.Tensor | None) -> torch.Tensor:
+        if self.window_gate_mode == "none":
+            return context
+        assert row is not None and row.shape == (8,)
+        return context + self.window_advance(row.to(context.device))
+
+    def _task_logits(self, context: torch.Tensor, candidates: torch.Tensor,
+                     rows: torch.Tensor | None) -> torch.Tensor:
+        if self.window_gate_mode == "shared_summary":
+            assert rows is not None and rows.shape == (len(candidates), 7)
+            candidates = candidates + self.window_task(rows.to(candidates.device))
+        # [H] 扩展为 [N, H]，与 [N, H] 拼接得到 [N, 2H]。
+        pair = torch.cat([context.unsqueeze(0).expand(len(candidates), -1), candidates], dim=-1)
+        return self.task_score_fc(pair).squeeze(-1)
 
     def _worker_selection_mask(
         self,
@@ -937,6 +968,7 @@ class ActorCriticWork3(nn.Module):
             condition_queries=self.condition_queries,
             query_program=self.query_program,
             include_dcp_facts=self.state_fusion == DCP_ROUTE1,
+            include_window_summary=self.window_gate_mode == "shared_summary",
         )
 
     def _candidate_embeddings(
@@ -1043,9 +1075,13 @@ class ActorCriticWork3(nn.Module):
         query_task_features = None
         if self.condition_queries:
             query_task_features = torch.stack([
-                table.best().features(snapshot.current_time, snapshot.h0)
-                for table in snapshot.query_tables
+                condition.features(snapshot.current_time, snapshot.h0)
+                for condition in (snapshot.window_query_conditions or
+                                  (table.best() for table in snapshot.query_tables))
             ]) if candidate_count else torch.empty((0, CONDITION_DIM))
+        windows = snapshot.window_summary
+        if self.window_gate_mode == "shared_summary" and windows is None:
+            raise ValueError("窗口策略缺少CPU快照摘要")
         sample_common = {
             "sample_record_version": 2,
             "decision_snapshot_id": (
@@ -1070,6 +1106,8 @@ class ActorCriticWork3(nn.Module):
             "condition_layout": CONDITION_LAYOUT,
             "condition_normalization": CONDITION_NORMALIZATION,
         }
+        if windows is not None:
+            sample_common.update(window_tasks=windows.tasks, window_gate=windows.gate)
 
         if candidate_count == 0:
             return (
@@ -1091,7 +1129,7 @@ class ActorCriticWork3(nn.Module):
         prob_advance = 0.0
         prob_stay = 1.0
         if snapshot.advance_available:
-            advance_logits = self._advance_logits(e_fused)
+            advance_logits = self._advance_logits(self._window_context(e_fused, sample_common.get("window_gate")))
             adv_softmax = torch.softmax(advance_logits, dim=-1)
             prob_stay = float(adv_softmax[0].item())
             prob_advance = float(adv_softmax[1].item())
@@ -1123,9 +1161,7 @@ class ActorCriticWork3(nn.Module):
 
         cand_feats = snapshot.candidate_task_features.to(device)
         cand_embed = self._candidate_embeddings(cand_feats, task_nodes, hier_dict, sample_common, query_task_features)
-        e_ctx_expanded = e_fused.unsqueeze(0).expand(candidate_count, -1)
-        task_pair = torch.cat([e_ctx_expanded, cand_embed], dim=-1)
-        task_logits = self.task_score_fc(task_pair).squeeze(-1)
+        task_logits = self._task_logits(e_fused, cand_embed, sample_common.get("window_tasks"))
         dist_task = Categorical(logits=task_logits)
         task_idx = (
             snapshot.candidate_task_keys.index(teacher_action["task_key"])
@@ -1380,7 +1416,7 @@ class ActorCriticWork3(nn.Module):
                 continue
 
             if rec.get("action_type") == "advance_to_next_event":
-                dist_advance = Categorical(logits=self._advance_logits(e_ctx))
+                dist_advance = Categorical(logits=self._advance_logits(self._window_context(e_ctx, rec.get("window_gate"))))
                 lp_advance = dist_advance.log_prob(torch.as_tensor(1, device=device))
                 parts["advance"] = lp_advance
                 log_probs.append(lp_advance)
@@ -1390,7 +1426,7 @@ class ActorCriticWork3(nn.Module):
             lp_advance = torch.zeros((), device=device)
             ent_advance = torch.zeros((), device=device)
             if rec.get("advance_available", False):
-                dist_advance = Categorical(logits=self._advance_logits(e_ctx))
+                dist_advance = Categorical(logits=self._advance_logits(self._window_context(e_ctx, rec.get("window_gate"))))
                 lp_advance = dist_advance.log_prob(torch.as_tensor(0, device=device))
                 parts["advance"] = lp_advance
                 ent_advance = dist_advance.entropy()
@@ -1403,9 +1439,7 @@ class ActorCriticWork3(nn.Module):
             task_idx = rec.get("task_idx", rec.get("selected_task_index", 0))
             cand_embed = self._candidate_embeddings(
                 cand_feats, task_nodes_list[i], hier_dict_list[i], rec, rec.get("query_task_features"))
-            e_ctx_exp = e_ctx.unsqueeze(0).expand(len(cand_feats), -1)
-            task_pair = torch.cat([e_ctx_exp, cand_embed], dim=-1)
-            task_logits = self.task_score_fc(task_pair).squeeze(-1)
+            task_logits = self._task_logits(e_ctx, cand_embed, rec.get("window_tasks"))
             dist_task = Categorical(logits=task_logits)
             lp_task = dist_task.log_prob(torch.as_tensor(task_idx, device=device))
             ent_task = dist_task.entropy()

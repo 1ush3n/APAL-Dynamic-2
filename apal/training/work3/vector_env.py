@@ -426,6 +426,7 @@ def _worker_main(
                         condition_queries=condition_queries,
                         query_program=request.get("query_program"),
                         include_dcp_facts=bool(request.get("include_dcp_facts", False)),
+                        include_window_summary=bool(request.get("include_window_summary", False)),
                     )
                 elif command == "step":
                     action = request.get("action")
@@ -517,6 +518,7 @@ class Work3VectorEnv:
         seed: int | None = None,
         condition_queries: bool = False,
         include_dcp_facts: bool = False,
+        include_window_summary: bool = False,
         query_program_path: str | Path | None = None,
     ) -> None:
         if type(num_envs) is not int or num_envs < 1:
@@ -532,6 +534,7 @@ class Work3VectorEnv:
         self._num_envs = num_envs
         self.condition_queries = condition_queries
         self.include_dcp_facts = include_dcp_facts
+        self.include_window_summary = include_window_summary
         self.query_program = load_condition_program(None if query_program_path is None else Path(query_program_path)) if condition_queries else None
         self._request_id = 0
         self._closed = False
@@ -965,6 +968,7 @@ class Work3VectorEnv:
                         "allow_postpone": allow_postpone,
                         "condition_queries": self.condition_queries,
                         "include_dcp_facts": self.include_dcp_facts,
+                        "include_window_summary": self.include_window_summary,
                         "query_program": self.query_program,
                     },
                 )
@@ -986,6 +990,7 @@ class Work3VectorEnv:
                         "allow_postpone": allow_postpone,
                         "condition_queries": self.condition_queries,
                         "include_dcp_facts": self.include_dcp_facts,
+                            "include_window_summary": self.include_window_summary,
                         "query_program": self.query_program,
                     },
                 )
