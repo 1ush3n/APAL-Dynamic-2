@@ -1,0 +1,66 @@
+# 工作三对比算法统一评测套件与受保护资产配置
+project_root_marker: "pyproject.toml"
+
+official_weights:
+  w_h: 1.0
+  w_t: 0.2
+  w_w: 0.05
+  w_p: 1.0
+  lambda_1: 0.1
+  lambda_2: 0.2
+  normalize_by_n: true
+  w_revision_time: null
+  w_revision_team: null
+  w_makespan: 1.0
+
+transfer_policy: "actual_cleared_v0"
+worker_pool_relpath: "data/worker_pool_fixed.csv"
+panel_json_relpath: "runs/work3_certified_curriculum/curriculum_20261123_01/evidence/industrial_inputs/panel.json"
+c43_baselines_relpath: "runs/work3_a1_vs_b1_industrial/a1_vs_b1_20261127_01/c43_baselines.json"
+a1_panel_csv_relpath: "runs/work3_a1_vs_b1_industrial/a1_vs_b1_20261127_01/a1_vs_b1_industrial_panel.csv"
+oppcost_registry_relpath: "runs/work3_multicrew_oppcost/oppcost_20261127_01/registry.json"
+
+protected_assets:
+  actor_critic_relpath: "apal/models/work3/actor_critic.py"
+  actor_critic_sha256: "9a164633292e5f61ce9569d3a3999e90feec1e87db4a330220693724c746cdc3"
+  c43_checkpoint_relpath: "runs/work3_query_placement/query_placement_20261118_01/artifacts/children/work3_query_placement/C_s43/checkpoints/pilot_method_query_weights.pt"
+  c43_checkpoint_sha256: "d1d47ef30c29ae16cf1e90861e345e83b8974287d32b4f48bba891bae0b324e1"
+
+seeds: [43, 44, 45, 46, 47]
+max_decisions_per_episode: 5000
+max_wall_seconds_eval: 1800.0
+ledger_abs_tol: 1.0e-8
+reconcile_abs_tol: 1.0e-6
+
+suites:
+  main_industrial:
+    description: "官方工业主套件（4 条件 × 5 种子 = 20 对）"
+    conditions:
+      - "680/nominal"
+      - "680/public_release"
+      - "283/nominal"
+      - "283/public_release"
+  blind_extrapolation:
+    description: "零样本跨规模盲测外推套件（2338/3182 开放子集 + 可扩展 K10 槽位）"
+    conditions:
+      - "2338/nominal"
+      - "2338/public_release"
+      - "3182/nominal"
+      - "3182/public_release"
+    extra_slots:
+      283_k10_nominal:
+        enabled: false
+        baseline_relpath: "data/work3/real_283_k10_baseline.json"
+        raw_relpath: "data/283.csv"
+        slots: 3
+        scenario: null
+        scope: "完整283十架外推"
+      680_k10_nominal:
+        enabled: false
+        baseline_relpath: "data/work3/real_680_k10_baseline.json"
+        raw_relpath: "data/680.csv"
+        slots: 3
+        scenario: null
+        scope: "完整680十架外推"
+
+output_root_relpath: "runs/work3_baselines"

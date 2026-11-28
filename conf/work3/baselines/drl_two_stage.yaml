@@ -1,0 +1,69 @@
+# Stage 4 图神经网络 DRL SOTA 与 Stage 5 方法学强对标两阶段预算配置
+hardware:
+  cuda_alloc_conf: "max_split_size_mb:128,garbage_collection_threshold:0.75"
+  per_process_vram_fraction: 0.85
+  train_amp_dtype: "bf16"
+  eval_amp_dtype: "fp32"
+  vram_warn_mb: 6200.0
+  vram_smoke_limit_mb: 2000.0
+  num_workers: 4
+
+two_stage_budget:
+  phase_a_env_steps: 16384
+  phase_b_env_steps: 49152
+  phase_b_max_env_steps: 65536
+  eval_interval_steps: 8192
+  plateau_rel_tol: 0.01
+  plateau_patience: 3
+  phase_a_min_improve_ratio: 0.15
+
+ppo:
+  hidden_dim: 64
+  num_heads: 4
+  num_layers: 2
+  lr: 3.0e-4
+  gamma: 1.0
+  gae_lambda: 0.95
+  clip_eps: 0.20
+  vf_coef: 0.50
+  ent_coef: 0.01
+  max_grad_norm: 0.50
+  rollout_steps: 512
+  ppo_epochs: 4
+  micro_batch_size: 16
+  grad_accum_steps: 4
+  replay_abs_err_tol: 1.0e-5
+
+ddqn:
+  hidden_dim: 64
+  num_heads: 2
+  num_layers: 2
+  lr: 3.0e-4
+  gamma: 1.0
+  batch_size: 32
+  buffer_capacity: 20000
+  warmup_steps: 2048
+  updates_per_transition: 0.25
+  target_sync_updates: 500
+  eps_start: 1.0
+  eps_end: 0.05
+  eps_decay: 0.999
+
+stage5:
+  lookahead:
+    iso_time_k: 3
+    iso_time_budget_sec: 55.0
+    relaxed_k: 5
+    relaxed_budget_sec: 180.0
+    rollout_horizon_steps: 12
+    team_uncertainty_gap: 0.25
+    postpone_prob_low: 0.15
+    postpone_prob_high: 0.85
+  preference_opt:
+    steps: 500
+    lr_grid: [3.0e-4, 1.0e-3, 3.0e-3]
+    po_cop_beta: 1.0
+    dpo_beta: 0.5
+    weight_decay: 1.0e-4
+  had_drl:
+    low_shaping_coef: 0.02

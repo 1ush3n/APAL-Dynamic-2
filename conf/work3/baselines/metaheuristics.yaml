@@ -1,0 +1,60 @@
+# Stage 3 统一零泄露解码器与六大元启发式配置
+budgets:
+  iso_time_sec: 50.0
+  relaxed_sec: 300.0
+  safety_buffer_sec: 2.0
+  replan_on_disturbance: true
+  replan_on_transfer: true
+
+ga:
+  pop_size: 24
+  elite_ratio: 0.15
+  tournament_k: 3
+  cx_prob: 0.80
+  mut_prob: 0.12
+  mut_sigma: 0.20
+
+sa:
+  initial_temp: 0.08
+  cooling_rate: 0.96
+  min_temp: 1.0e-4
+  noise_sigma: 0.22
+
+ig:
+  destroy_ratio: 0.12
+  noise_sigma: 0.25
+
+beam:
+  beam_width: 4
+  branch_factor: 4
+  max_levels: 12
+  patience: 4
+
+qlpso:
+  swarm_size: 16
+  max_vel: 0.25
+  q_alpha: 0.20
+  q_gamma: 0.90
+  eps_start: 0.25
+  eps_end: 0.05
+  eps_decay: 0.95
+  # 6 组 (w, c1, c2) 动作配置，覆盖强探索到精炼收敛
+  actions:
+    - [0.90, 2.20, 1.20]
+    - [0.80, 1.80, 1.50]
+    - [0.70, 1.50, 1.80]
+    - [0.60, 1.40, 2.00]
+    - [0.50, 1.20, 2.20]
+    - [0.40, 1.00, 2.40]
+
+alns:
+  destroy_min_ratio: 0.08
+  destroy_max_ratio: 0.20
+  segment_length: 10
+  reaction_factor: 0.20
+  score_best: 10.0
+  score_improve: 5.0
+  score_accept: 1.0
+  sa_init_temp: 0.06
+  sa_cooling: 0.96
+  sa_min_temp: 1.0e-4
