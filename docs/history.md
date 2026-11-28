@@ -1,5 +1,17 @@
 # 历史资料、运行证据与恢复
 
+## 2026年11月28日单分支收口与实验资产归档
+
+本次从 `work3-dcp-route1-20261122`（`f93dc7a`）固化 `actor_critic.py` 至 `40e24f63144e59e7fbf2c6ea4b1d734ea6159f44` 并线性快进合并入唯一主干 `main`，不提交私有逐文件归档路径清单到 Git。详细策略与验收记录见[当前维护记录](maintenance.md)。
+
+- **离线 Git 冷备**：`D:\OneDrive\研究生\归档\APAL-Dynamic-2\git_backups\APAL-Dynamic-2_pre_consolidation_20261128.bundle`（完整 29 refs，`git bundle verify` 通过）及独立备份 `actor_critic_20261128_9a164633.py`。
+- **历史分支标签恢复**：11 个历史分支均已创建并推送只读标签 `archive/<branch>`（含远程 `review/work3-consistency-20260928-130aa49`）；需恢复任意历史分支时直接执行 `git checkout -b <branch> archive/<branch>`。
+- **外迁冷备目录**：`D:\OneDrive\研究生\归档\APAL-Dynamic-2\20261128_consolidation\`：
+  - `consolidation_archive_manifest.json`（SHA-256：`d4d14ab47e5971da4944c9d7831475741b9d150ec572f21d5c421fdebeda74a2`）：共登记 253 文件 / 168,559,590 字节（含 7 个零引用 `runs/` 目录 239 文件 / 168,367,043 字节、11 个零引用 `scripts/work3/*.py` 11 文件 / 129,310 字节、3 个审计证据文件 63,237 字节）；
+  - 初轮曾外迁的 12 个 `runs/` 目录（3,352 文件 / 716,128,706 字节）经全仓库传递闭包核查确认被工作三历史实验脚本通过相对路径动态引用，已依据 `consolidation_archive_manifest_initial.json`（SHA-256：`adea8b73c81d0480fe2053de17fc9fa70ce960b9f3f723343053b41e3df255d9`）按原 `mtime_ns` 与逐文件 SHA-256 无损回迁至仓库 `runs/` 原位并移除外部重复副本，随后通过 `tests/work3/baselines/` 全量 17 项测试与 `IntegrityGuard` 校验。
+
+---
+
 ## 2026年11月17日本机资料补充整理
 
 本次从 `dbc33c90728249f590a5b4293ec6f237a63160b1` 开始。普通资料根仍为 `D:\OneDrive\研究生\归档\APAL-Dynamic-2`，没有压缩整套研究资料或重写历史。以下清单是本机私有资产索引，不提交逐文件私有路径到Git。

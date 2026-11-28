@@ -1,5 +1,40 @@
 # 当前目录与实施记录
 
+## 2026-11-28：单分支收口至 main 与三档资产/脚本安全整理
+
+本次整理起点为工作分支 `work3-dcp-route1-20261122`（提交 `f93dc7a`，完成工作三对比算法 6 处 P0/P1 修复），整理前本地 `main` 位于 `130aa49`、`origin/main` 位于 `9749c07`。整理过程中未修改任何模型权重、工艺数据或历史运行语义，未运行 `git reset --hard`、`git clean -fdx` 或无登记 `rm -rf`。
+
+### 分支收口与冷备恢复
+
+- **核心接口固化与合并**：将工作区已核验的 `apal/models/work3/actor_critic.py`（SHA-256 `9a164633292e5f61ce9569d3a3999e90feec1e87db4a330220693724c746cdc3`）正式提交为 `40e24f63144e59e7fbf2c6ea4b1d734ea6159f44`；随后以 `git merge --ff-only` 线性快进合并至 `main` 并推送至 `origin/main`。
+- **完整历史标签归档**：为全部 11 个旧分支创建永久注释标签 `archive/<branch>` 并推送至远端（`apal-namespace-20261117`、`project-layout-20261116`、`review/work3-consistency-20260928-130aa49`、`work3-bc-diagnosis-20261117`、`work3-bc-sampling-20261117`、`work3-dcp-route1-20261122`、`work3-next-round-p2-1-p1-3-p2-2`、`work3-ppo-query-ablation-20261118`、`work3-pretrain-pilot-20261117`、`work3-query-migration-20261115`、`work3-query-placement-20261118`）。任意历史分支均可通过 `git checkout -b <branch> archive/<branch>` 无损检出，确认 `main` 通过全量验收后已安全删除 10 个本地旧分支（`git branch -d`）与 9 个远端旧分支。
+- **离线整库冷备**：`D:\OneDrive\研究生\归档\APAL-Dynamic-2\git_backups\APAL-Dynamic-2_pre_consolidation_20261128.bundle`（29 refs，`git bundle verify` 通过）及独立源码副本 `actor_critic_20261128_9a164633.py`。
+
+### 三档资产治理与依规回迁纠偏
+
+外部普通归档根位于 `D:\OneDrive\研究生\归档\APAL-Dynamic-2\20261128_consolidation\`（私有逐文件清单不提交至 Git）：
+
+- **红档就地保留**：6 顶层生产树目录（`apal/`、`conf/`、`data/`、`docs/`、`scripts/`、`tests/`）及 `runs/` 下 47 个核心与依赖目录（35 个初始定型与显性依赖目录 + 12 个经跨目录动态 import/指纹链复核回迁的依赖目录）。
+- **隐性依赖发现与无损回迁**：初轮外迁 19 个 `runs/`（3,605 文件 / 884,688,296 字节，初始清单 `consolidation_archive_manifest_initial.json`，SHA-256 `adea8b73c81d0480fe2053de17fc9fa70ce960b9f3f723343053b41e3df255d9`）后，在 `tests/work3/baselines/test_stage5_method_comparisons.py` 暴露 `scale_common.py` 通过相对路径动态导入 `common_eq.py` 触发 `ModuleNotFoundError`。经含 `.py/.yaml/.yml/.json` 的全仓库传递闭包复核，按原 `mtime_ns` 与逐文件 SHA-256 无损回迁 12 个依赖目录（`work3_crew_clock_bc`、`work3_crew_dynamic_coverage`、`work3_crew_equal_n`、`work3_crew_exposure`、`work3_crew_pair_margin`、`work3_crew_preference`、`work3_crew_readout`、`work3_crew_score_audit`、`work3_dcp_route1`、`work3_gate_exploration`、`work3_native_pointer`、`work3_ppo_boundary`，共 3,352 文件 / 716,128,706 字节）并移除归档区重复副本。
+- **最终外迁留存归档**：`consolidation_archive_manifest.json`（SHA-256：`d4d14ab47e5971da4944c9d7831475741b9d150ec572f21d5c421fdebeda74a2`），共 **253 文件 / 168,559,590 字节**：
+  - 7 个零引用 `runs/` 目录（239 文件 / 168,367,043 字节）：`work3_b1_curriculum`、`work3_bc_gradient`、`work3_dcp_followup`、`work3_dcp_residual`、`work3_one_pair`、`work3_pending_windows`、`work3_window_transfer`；
+  - 11 个零引用 `scripts/work3/*.py` 脚本（11 文件 / 129,310 字节，逐文件校验后 `git rm`）：`collect_validation_trajectories.py`、`dcp_window_open_cases.py`、`dcp_window_probe.py`、`dcp_window_training.py`、`inspect_report.py`、`preflight.py`、`prepare_local_data.py`、`reproduce_dcp_advance_window_followup.py`、`run_comprehensive_validation.py`、`run_local.py`、`verify_local_data.py`；
+  - 3 个审计证据文件（`audit_evidence/`，3 文件 / 63,237 字节）。
+- **绿档具名安全清理**：`runs/default`、`runs/lightning_smoke`、`.pytest_cache`、`runs/work3_engineering_closeout_r1_1024_v1`（0 文件 / 64 空目录）及 23 个 `__pycache__` 目录（92 个 `.pyc` 文件 / 2,705,435 字节）。
+
+### 实际核验（`main` 分支）
+
+使用 `D:/Conda/envs/rag_env/python.exe -B -X utf8` 与仓库外 `--basetemp`、`-p no:cacheprovider`：
+
+| 检查项 | 实测结果 |
+|---|---|
+| `IntegrityGuard` 基线与回查 | `runs/work3_baselines/stage0_audit/protected_fingerprints.json` 已刷新，`historical_file_count=7112`、`data_file_count=528`、`actor_critic_sha256=9a164633...`、`c43_checkpoint_sha256=d1d47ef3...`、`unchanged=True` |
+| `pytest --collect-only tests/work3/` | **823 tests collected in 12.39s**，0 收集错误（确认移除 11 个旧脚本零断链） |
+| 核心物理与查询回归（4 文件） | `test_transfer_semantics.py`、`test_same_timestamp_events.py`、`test_worker_mask_replay.py`、`test_scheduling_queries.py`：**55 passed in 87.63s** |
+| 工作三外部对比算法全量测试（T0–T4 / Stage 1–6） | `tests/work3/baselines/`：**17 passed in 623.06s**（0 failed, 0 skipped） |
+
+---
+
 ## 2026-11-17：单一apal包、本机资产及入口整理
 
 起点为 `dbc33c90728249f590a5b4293ec6f237a63160b1`，独立分支 `apal-namespace-20261117`。资产提交 `482d8ba68f59ac9f686546c7f3adcf1f0e28b4a9`；代码提交 `215caace0db0c6ce8a8ea6994babfeeef051fd81`；本报告、导航与唯一迁移表以随后文档提交保存。没有合并main、改写历史、删除其它分支/worktree/stash或浅克隆替换工作目录。GitHub默认main没有自动变更，审阅应选择本分支。
