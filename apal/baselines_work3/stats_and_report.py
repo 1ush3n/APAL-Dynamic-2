@@ -162,14 +162,32 @@ def summarize_single_condition_n5(
     }
 
 
+def _resolve_reference_algo(
+    rows_by_algo: Mapping[str, Any],
+    reference_algo: str,
+) -> str:
+    """兼容 Multi-Only-A1 与 Multi-Only A1 常见别名，确保与 internal_importer 输出无缝对齐。"""
+    if reference_algo in rows_by_algo:
+        return reference_algo
+    aliases = {
+        "Multi-Only-A1": "Multi-Only A1",
+        "Multi-Only A1": "Multi-Only-A1",
+    }
+    alt = aliases.get(reference_algo)
+    if alt and alt in rows_by_algo:
+        return alt
+    return reference_algo
+
+
 def summarize_paired_layer(
     rows_by_algo: Mapping[str, dict[tuple[str, int], dict[str, Any]]],
     *,
-    reference_algo: str = "Multi-Only A1",
+    reference_algo: str = "Multi-Only-A1",
     n_boot: int = 10000,
     seed: int = 20261128,
 ) -> dict[str, Any]:
     """对已收集的多算法多条件多局结果执行完整三层统计检验。"""
+    reference_algo = _resolve_reference_algo(rows_by_algo, reference_algo)
     assert reference_algo in rows_by_algo, f"缺少基准参照算法: {reference_algo}"
     ref_map = rows_by_algo[reference_algo]
 
@@ -346,7 +364,7 @@ def aggregate_summary_rows(
 ) -> list[dict[str, Any]]:
     """生成用于论文总表和绘图的全算法汇总指标行。"""
     summary: list[dict[str, Any]] = []
-    ref_name = str(stats_bundle.get("reference_algo", "Multi-Only A1"))
+    ref_name = str(stats_bundle.get("reference_algo", "Multi-Only-A1"))
     layer_a = stats_bundle.get("layer_a_n20", {})
 
     for algo_name, amap in rows_by_algo.items():
@@ -499,7 +517,7 @@ def generate_pareto_frontier_figure(
         blk = str(r["block"])
         x_t = np.log10(max(1e-3, float(r["wall_sec_mean"])))
         y_j = float(r["j_mean"])
-        is_main = "Multi-Only A1" in str(r["algo_name"])
+        is_main = any(tag in str(r["algo_name"]) for tag in ("Multi-Only-A1", "Multi-Only A1"))
         lbl = blk if blk not in seen_labels else None
         if lbl:
             seen_labels.add(lbl)
@@ -576,7 +594,7 @@ def build_publication_pack(
     *,
     csv_paths: Sequence[Path],
     output_dir: Path,
-    reference_algo: str = "Multi-Only A1",
+    reference_algo: str = "Multi-Only-A1",
     n_boot: int = 10000,
 ) -> dict[str, Any]:
     """聚合所有阶段结果并产出统计 JSON、IEEE LaTeX 表与双联帕累托图。"""
@@ -585,6 +603,7 @@ def build_publication_pack(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     rows_by_algo = load_rows_from_csv_files(csv_paths)
+    reference_algo = _resolve_reference_algo(rows_by_algo, reference_algo)
     if reference_algo not in rows_by_algo and rows_by_algo:
         reference_algo = next(iter(rows_by_algo.keys()))
 

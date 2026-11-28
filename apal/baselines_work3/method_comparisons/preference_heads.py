@@ -315,34 +315,75 @@ def train_dpo_head(
 def evaluate_native_worker_head_on_counterfactuals(
     net: ActorCriticWork3,
 ) -> dict[str, Any]:
-    """评估冻结 C43/偏好微调选人头在 54 对训练面与封存 old_6 上的严格成对精确率（只读评估）。"""
+    """评估冻结 C43/偏好微调选人头在 54 对训练面与封存 old_6 / mid_6 上的严格精确率（只读评估）。"""
     device = next(net.parameters()).device
     old_train, mid_train, set_lp_fn, obs_to_device_fn, _ = _load_counterfactual_bundles()
+
+    def _root_ok(st: dict[str, Any]) -> bool:
+        obs_dev = obs_to_device_fn(st["observation"], device)
+        best_team = tuple(sorted(int(w) for w in st["best_team"]))
+        scores = {
+            tuple(sorted(int(w) for w in t)): float(set_lp_fn(net, obs_dev, tuple(t)).item())
+            for t in st["team_costs"]
+        }
+        pred_team = max(scores.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        return pred_team == best_team
 
     def _pair_acc(pairs: Sequence[dict[str, Any]]) -> tuple[int, int]:
         wins = 0
         with torch.inference_mode(), torch.amp.autocast("cuda", enabled=False):
             for p in pairs:
-                ok_pair = True
-                for st in p["states"].values():
-                    obs_dev = obs_to_device_fn(st["observation"], device)
-                    best_team = tuple(sorted(int(w) for w in st["best_team"]))
-                    scores = {
-                        tuple(sorted(int(w) for w in t)): float(set_lp_fn(net, obs_dev, tuple(t)).item())
-                        for t in st["team_costs"]
-                    }
-                    pred_team = max(scores.items(), key=lambda kv: (kv[1], kv[0]))[0]
-                    if pred_team != best_team:
-                        ok_pair = False
-                if ok_pair:
+                if all(_root_ok(st) for st in p["states"].values()):
                     wins += 1
         return wins, len(pairs)
 
     o_w, o_n = _pair_acc(old_train)
     m_w, m_n = _pair_acc(mid_train)
-    return {
+
+    result: dict[str, Any] = {
         "old_train_pair_acc": f"{o_w}/{o_n}",
         "mid_train_pair_acc": f"{m_w}/{m_n}",
         "old_train_wins": o_w,
         "mid_train_wins": m_w,
     }
+
+    cache_path = resolve_repo_path(
+        "runs/work3_multicrew_oppcost/oppcost_20261127_01/oppcost_dataset_cache.pt"
+    )
+    if cache_path.is_file():
+        bundle = torch.load(cache_path, map_location="cpu", weights_only=False)
+        old_6 = bundle.get("old_6", [])
+        mid_6 = bundle.get("mid_6", [])
+
+        with torch.inference_mode(), torch.amp.autocast("cuda", enabled=False):
+            old6_root_wins = 0
+            old6_by_mother: dict[str, list[bool]] = {}
+            for st in old_6:
+                ok = _root_ok(st)
+                old6_root_wins += int(ok)
+                old6_by_mother.setdefault(str(st.get("mother", "")), []).append(ok)
+            old6_pair_wins = sum(1 for vals in old6_by_mother.values() if vals and all(vals))
+
+            mid6_early = [st for st in mid_6 if str(st.get("stage", "")) == "early"]
+            mid6_shared = [
+                st for st in mid_6 if str(st.get("stage", "")) == "mid" and not bool(st.get("best_is_third", False))
+            ]
+            mid6_third = [
+                st for st in mid_6 if str(st.get("stage", "")) == "mid" and bool(st.get("best_is_third", False))
+            ]
+            e_w = sum(int(_root_ok(st)) for st in mid6_early)
+            s_w = sum(int(_root_ok(st)) for st in mid6_shared)
+            t_w = sum(int(_root_ok(st)) for st in mid6_third)
+            tot_w = e_w + s_w + t_w
+
+        result.update(
+            {
+                "old6_root_acc": f"{old6_root_wins}/{len(old_6)}",
+                "old6_pair_acc": f"{old6_pair_wins}/{len(old6_by_mother)}",
+                "mid6_early_acc": f"{e_w}/{len(mid6_early)}",
+                "mid6_shared_acc": f"{s_w}/{len(mid6_shared)}",
+                "mid6_third_acc": f"{t_w}/{len(mid6_third)}",
+                "mid6_total_acc": f"{tot_w}/{len(mid_6)}",
+            }
+        )
+    return result

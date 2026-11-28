@@ -29,7 +29,8 @@ from apal.baselines_work3.drl.common_heads import (
 from apal.baselines_work3.drl.daniel_sparse import DanielAPALModel
 from apal.baselines_work3.drl.hgnn_drl import HGNNDRLModel
 from apal.baselines_work3.drl.l2d_ppo import L2DAPALModel
-from apal.baselines_work3.harness import build_work3_env, load_suite_specs
+from apal.baselines_work3.drl.training_scenarios import build_drl_training_specs
+from apal.baselines_work3.harness import build_work3_env
 from apal.baselines_work3.protocol import (
     PolicyCategory,
     PolicyDecisionMeta,
@@ -476,7 +477,7 @@ def train_ppo_two_stage(
     max_env_steps_override: int | None = None,
     rollout_steps_override: int | None = None,
     micro_batch_size_override: int | None = None,
-    suite_name: str = "main_industrial",
+    train_specs: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """使用 PyTorch Lightning 执行 PPO 两阶段训练与断点精确续训。"""
     cfg = load_baselines_config("drl_two_stage")
@@ -531,7 +532,7 @@ def train_ppo_two_stage(
     micro_bs = int(cfg.ppo.micro_batch_size if micro_batch_size_override is None else micro_batch_size_override)
     ppo_epochs = int(cfg.ppo.ppo_epochs)
 
-    specs = list(load_suite_specs(suite_name).values())
+    specs = list(train_specs) if train_specs is not None else build_drl_training_specs(seed=int(seed))
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = out_dir / "checkpoints"

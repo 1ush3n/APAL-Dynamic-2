@@ -29,11 +29,14 @@ def test_stage5_c43_lookahead_and_budget_fallback(
         tier="iso_time",
         top_k=2,
         rollout_horizon_steps=2,
-        budget_sec_override=2.5,
+        budget_sec_override=15.0,
     )
     row, trace = eval_harness.evaluate_episode(la, condition="680/nominal", seed=43, save_trace=True)
     assert row["feasible"] is True
     assert eval_harness.cold_replay_trace(trace)["err_J"] <= 1e-6
+    # 回归 P0-3：不确定性门控下高置信步应跳过前瞻，仅不确定步触发前瞻
+    assert la.high_confidence_skips > 0
+    assert la.lookahead_triggers > 0
 
     # 强制预算为 0s，验证必然触发 fallback 回到 C43 原生决策
     la_zero = C43LookaheadPolicy(
@@ -74,6 +77,26 @@ def test_stage5_po_cop_bt_and_dpo_freeze_backbone_and_had_drl(
 
     cf = evaluate_native_worker_head_on_counterfactuals(bt_res["model"])
     assert "old_train_pair_acc" in cf and "mid_train_pair_acc" in cf
+    # 回归 P1-2：确认封存 old_6 与 mid_6 只读评测指标齐全
+    for key in ("old6_pair_acc", "mid6_early_acc", "mid6_shared_acc", "mid6_third_acc"):
+        assert key in cf, f"缺少封存留出评测字段: {key}"
+
+    # 回归 P1-2 & P1-3：验证 Stage 5 CLI 的 --lr 与 --seeds 参数单步闭环可执行
+    from scripts.work3.baselines.run_stage5_method_comparisons import main as stage5_main
+    rc5 = stage5_main(
+        [
+            "--method",
+            "po_cop_bt",
+            "--seeds",
+            "43",
+            "--lr",
+            "0.003",
+            "--output-dir",
+            str(tmp_path / "stage5_cli"),
+            "--verify-only",
+        ]
+    )
+    assert rc5 == 0
 
     had_res = train_had_drl_two_stage(
         output_dir=tmp_path / "had",

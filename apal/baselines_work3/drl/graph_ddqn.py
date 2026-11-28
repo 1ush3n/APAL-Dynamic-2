@@ -27,7 +27,8 @@ from apal.baselines_work3.drl.common_heads import (
     extract_macro_candidates,
 )
 from apal.baselines_work3.drl.hgnn_drl import HGNNEncoder
-from apal.baselines_work3.harness import Work3FairEvalHarness, build_work3_env, load_suite_specs
+from apal.baselines_work3.drl.training_scenarios import build_drl_training_specs
+from apal.baselines_work3.harness import build_work3_env
 from apal.baselines_work3.protocol import (
     PolicyCategory,
     PolicyDecisionMeta,
@@ -441,11 +442,11 @@ def train_graph_ddqn_two_stage(
     phase: str = "phase_a",
     resume_from: Path | None = None,
     max_env_steps_override: int | None = None,
-    suite_name: str = "main_industrial",
+    train_specs: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """执行 Graph-DDQN 两阶段训练（Phase A 16384 -> Phase B +49152 断点续训）。"""
+    """执行 Graph-DDQN 两阶段训练（Phase A 16384 -> Phase B +49152 断点续训，零评测集泄露）。"""
     cfg = load_baselines_config("drl_two_stage")
-    specs = list(load_suite_specs(suite_name).values())
+    specs = list(train_specs) if train_specs is not None else build_drl_training_specs(seed=int(seed))
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = out_dir / "checkpoints"

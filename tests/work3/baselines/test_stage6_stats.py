@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from apal.baselines_work3.internal_importer import import_c43_and_a1_from_archive
 from apal.baselines_work3.stats_and_report import (
     CONDITIONS_ORDER,
     SEEDS_ORDER,
@@ -101,3 +102,19 @@ def test_stage6_three_layer_stats_and_latex_figure_generation(tmp_path: Path) ->
     assert "OFFLINE\\_ORACLE" in tex_content
     assert Path(pack["pdf_path"]).is_file() and Path(pack["pdf_path"]).stat().st_size > 1000
     assert Path(pack["png_path"]).is_file() and Path(pack["png_path"]).stat().st_size > 1000
+
+
+def test_stage6_default_anchor_matches_internal_importer() -> None:
+    """回归 P1-1：验证 summarize_paired_layer 默认 Multi-Only-A1 锚点及别名可直接对接归档导出。"""
+    arch_rows = import_c43_and_a1_from_archive()
+    assert len(arch_rows) > 0
+    grouped: dict[str, dict[tuple[str, int], dict[str, Any]]] = {}
+    for r in arch_rows:
+        grouped.setdefault(str(r["algo_name"]), {})[(str(r["condition"]), int(r["seed"]))] = r
+
+    st_default = summarize_paired_layer(grouped, n_boot=50)
+    assert st_default["reference_algo"] == "Multi-Only-A1"
+    assert "Frozen-C43" in st_default["layer_a_n20"]
+
+    st_alias = summarize_paired_layer(grouped, reference_algo="Multi-Only A1", n_boot=50)
+    assert st_alias["reference_algo"] == "Multi-Only-A1"

@@ -33,6 +33,11 @@ from apal.baselines_work3.drl.lightning_ppo import (
     collect_ppo_rollout,
     train_ppo_two_stage,
 )
+from apal.baselines_work3.drl.training_scenarios import (
+    build_drl_training_specs,
+    collect_locked_eval_scenario_fingerprints,
+    compute_scenario_sha256,
+)
 
 __all__ = [
     "WORK3_NODE_DIMS",
@@ -55,4 +60,7 @@ __all__ = [
     "build_drl_model",
     "collect_ppo_rollout",
     "train_ppo_two_stage",
+    "build_drl_training_specs",
+    "collect_locked_eval_scenario_fingerprints",
+    "compute_scenario_sha256",
 ]

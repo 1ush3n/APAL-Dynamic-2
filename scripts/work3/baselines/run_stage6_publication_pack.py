@@ -25,7 +25,7 @@ def main(argv: list[str] | None = None) -> int:
         "--output-dir",
         default="runs/work3_baselines/stage6_publication_pack",
     )
-    parser.add_argument("--reference-algo", default="Multi-Only A1")
+    parser.add_argument("--reference-algo", default="Multi-Only-A1")
     parser.add_argument("--n-boot", type=int, default=10000)
     args = parser.parse_args(argv)
 

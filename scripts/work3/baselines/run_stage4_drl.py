@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import sys
 from pathlib import Path
@@ -16,7 +17,6 @@ import torch
 from apal.baselines_work3.drl import (
     GraphDDQNAPALAgent,
     Work3DRLPolicyWrapper,
-    build_drl_model,
     train_ppo_two_stage,
 )
 from apal.baselines_work3.drl.graph_ddqn import train_graph_ddqn_two_stage
@@ -32,11 +32,20 @@ PPO_ALGOS: tuple[str, ...] = ("l2d_ppo", "hgnn_drl", "daniel_apal")
 ALL_ALGOS: tuple[str, ...] = (*PPO_ALGOS, "graph_ddqn")
 
 
+def _parse_seeds(seed: int, seeds_arg: str | None) -> list[int]:
+    if not seeds_arg:
+        return [int(seed)]
+    vals = [int(part.strip()) for part in str(seeds_arg).split(",") if part.strip()]
+    assert vals, "--seeds 参数不能为空"
+    return vals
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="工作三 Stage 4 外部 DRL SOTA 两阶段训练与评测")
     parser.add_argument("--algo", default="all", choices=[*ALL_ALGOS, "all"])
     parser.add_argument("--phase", default="phase_a", choices=["phase_a", "phase_b", "full"])
     parser.add_argument("--seed", type=int, default=43)
+    parser.add_argument("--seeds", default=None, help="逗号分隔种子列表，如 43,44,45,46,47（优先于 --seed）")
     parser.add_argument("--resume", default=None, help="Phase B 续训检查点路径")
     parser.add_argument("--suite", default="main_industrial", choices=["main_industrial", "blind_extrapolation"])
     parser.add_argument("--output-dir", default="runs/work3_baselines/stage4_drl")
@@ -45,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = load_baselines_config("drl_two_stage")
     configure_rtx4060_runtime(vram_fraction=float(cfg.hardware.per_process_vram_fraction))
-    lock_all_seeds(int(args.seed), deterministic_torch=True)
+    seed_list = _parse_seeds(int(args.seed), args.seeds)
 
     guard = IntegrityGuard()
     guard.verify()
@@ -62,63 +71,86 @@ def main(argv: list[str] | None = None) -> int:
     summaries: list[dict[str, Any]] = []
     eval_rows: list[dict[str, Any]] = []
 
-    for algo in selected:
-        algo_dir = out_dir / algo
-        step_override = 32 if args.verify_only else None
-        rollout_override = 16 if args.verify_only else None
-        mb_override = 8 if args.verify_only else None
+    step_override = 16 if args.verify_only else None
+    rollout_override = 8 if args.verify_only else None
+    mb_override = 4 if args.verify_only else None
 
-        if algo in PPO_ALGOS:
-            res = train_ppo_two_stage(
-                algo=algo,
-                output_dir=algo_dir,
-                seed=int(args.seed),
-                phase=str(args.phase if args.phase != "full" else "phase_a"),
-                resume_from=Path(args.resume) if args.resume else None,
-                max_env_steps_override=step_override,
-                rollout_steps_override=rollout_override,
-                micro_batch_size_override=mb_override,
-                suite_name="main_industrial",
-            )
-            policy = Work3DRLPolicyWrapper(
-                name=f"{algo}_{args.phase}",
-                model=res["model"],
-                device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
-                deterministic=True,
-            )
-        else:
-            res = train_graph_ddqn_two_stage(
-                output_dir=algo_dir,
-                seed=int(args.seed),
-                phase=str(args.phase if args.phase != "full" else "phase_a"),
-                resume_from=Path(args.resume) if args.resume else None,
-                max_env_steps_override=step_override,
-                suite_name="main_industrial",
-            )
-            agent: GraphDDQNAPALAgent = res["agent"]
-            policy = agent.as_policy(name=f"{algo}_{args.phase}")
+    for cur_seed in seed_list:
+        lock_all_seeds(cur_seed, deterministic_torch=True)
+        for algo in selected:
+            algo_dir = out_dir / algo
+            if args.phase == "full":
+                phases_to_run = ["phase_a", "phase_b"]
+            else:
+                phases_to_run = [str(args.phase)]
 
-        summaries.append({k: v for k, v in res.items() if k not in ("model", "agent")})
-        for cond_name in cond_names:
-            row, trace_doc = harness.evaluate_episode(
-                policy,
-                condition=cond_name,
-                seed=int(args.seed),
-                budget_tier=str(args.phase),
-                save_trace=True,
-            )
-            eval_rows.append(row)
-            if args.verify_only and trace_doc is not None:
-                replay_res = harness.cold_replay_trace(trace_doc)
-                assert float(replay_res["err_J"]) <= 1e-6, f"冷复算失败: {algo} / {cond_name}"
+            cur_resume = Path(args.resume) if (args.resume and args.phase == "phase_b") else None
+            final_res: dict[str, Any] | None = None
+            for ph in phases_to_run:
+                if algo in PPO_ALGOS:
+                    res = train_ppo_two_stage(
+                        algo=algo,
+                        output_dir=algo_dir,
+                        seed=cur_seed,
+                        phase=ph,
+                        resume_from=cur_resume,
+                        max_env_steps_override=step_override,
+                        rollout_steps_override=rollout_override,
+                        micro_batch_size_override=mb_override,
+                    )
+                else:
+                    res = train_graph_ddqn_two_stage(
+                        output_dir=algo_dir,
+                        seed=cur_seed,
+                        phase=ph,
+                        resume_from=cur_resume,
+                        max_env_steps_override=step_override,
+                    )
+                summaries.append({k: v for k, v in res.items() if k not in ("model", "agent")})
+                cur_resume = Path(res["checkpoint"])
+                final_res = res
 
-    harness.write_results_csv(out_dir / f"stage4_{args.suite}_{args.phase}_s{args.seed}.csv", eval_rows)
-    (out_dir / f"stage4_{args.suite}_{args.phase}_s{args.seed}_train_summary.json").write_text(
+            assert final_res is not None
+            if algo in PPO_ALGOS:
+                policy: Any = Work3DRLPolicyWrapper(
+                    name=f"{algo}_{args.phase}",
+                    model=final_res["model"],
+                    device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
+                    deterministic=True,
+                )
+            else:
+                agent: GraphDDQNAPALAgent = final_res["agent"]
+                policy = agent.as_policy(name=f"{algo}_{args.phase}")
+
+            for cond_name in cond_names:
+                row, trace_doc = harness.evaluate_episode(
+                    policy,
+                    condition=cond_name,
+                    seed=cur_seed,
+                    budget_tier=str(args.phase),
+                    save_trace=True,
+                )
+                eval_rows.append(row)
+                if args.verify_only and trace_doc is not None:
+                    replay_res = harness.cold_replay_trace(trace_doc)
+                    assert float(replay_res["err_J"]) <= 1e-6, f"冷复算失败: {algo} / {cond_name}"
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    stem = (
+        f"stage4_{args.suite}_{args.phase}_s{seed_list[0]}"
+        if len(seed_list) == 1
+        else f"stage4_{args.suite}_{args.phase}_seeds{len(seed_list)}"
+    )
+    harness.write_results_csv(out_dir / f"{stem}.csv", eval_rows)
+    (out_dir / f"{stem}_train_summary.json").write_text(
         json.dumps(summaries, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     guard.verify()
-    print(json.dumps({"status": "OK", "train_summaries": summaries, "eval_rows": len(eval_rows)}, ensure_ascii=False, indent=2))
+    print(json.dumps({"status": "OK", "seeds": seed_list, "train_summaries": summaries, "eval_rows": len(eval_rows)}, ensure_ascii=False, indent=2))
     return 0
 
 

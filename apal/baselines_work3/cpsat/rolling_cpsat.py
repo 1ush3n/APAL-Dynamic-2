@@ -15,6 +15,7 @@ from apal.baselines_work3.rules.classic_rules import enumerate_candidate_teams_b
 from apal.baselines_work3.rules.composite_rules import MWKRLWRRule
 from apal.baselines_work3.visible_wrapper import VisibleOnlyEnvProxy
 from apal.envs.work3.core_types import ActionBranch, MultiAircraftState, TaskStatus
+from apal.envs.work3.event_queue import EventType
 from apal.utils.work3.objective_evaluator import evaluate_trajectory_objective
 
 
@@ -67,12 +68,21 @@ class RollingHorizonCPSATPolicy:
         self._planned_queue.clear()
         self._fallback_rule.reset_episode(proxy, seed=43)
 
+    def _clone_for_eval(self, proxy: VisibleOnlyEnvProxy) -> Any:
+        """构造内部前向与回放校验的仿真副本（在线模式严格剥离未揭示未来扰动）。"""
+        return proxy.clone_visible_only()
+
+    def _oracle_ready_time_overrides(self, proxy: VisibleOnlyEnvProxy) -> dict[str, float]:
+        """返回未来全知延迟下界覆盖（在线模式固定为空字典，确保零未来泄露）。"""
+        del proxy
+        return {}
+
     def _compute_mwkr_hint(
         self,
         proxy: VisibleOnlyEnvProxy,
     ) -> tuple[float, dict[str, dict[str, Any]], list[dict[str, Any]]]:
-        """在零泄露克隆上运行 MWKR-LWR 获取合法热启动计划、目标值与动作序列。"""
-        sim_env = proxy.clone_visible_only()
+        """在指定口径克隆上运行 MWKR-LWR 获取合法热启动计划、目标值与动作序列。"""
+        sim_env = self._clone_for_eval(proxy)
         sim_proxy = VisibleOnlyEnvProxy(sim_env, static_cache=proxy.static_cache)
         hint_rule = MWKRLWRRule(allow_postpone=True)
         hint_rule.reset_episode(sim_proxy, seed=43)
@@ -188,10 +198,12 @@ class RollingHorizonCPSATPolicy:
 
         active_keys = {t.task_key for t in active_station_tasks}
         env_for_check = proxy._env if solve_source_env is None else solve_source_env
+        oracle_ready_map = self._oracle_ready_time_overrides(proxy)
 
         for t in active_station_tasks:
             tkey = t.task_key
-            r_i = max(now_i, int(round(float(t.material_ready_time) * scale)))
+            eff_ready = max(float(t.material_ready_time), float(oracle_ready_map.get(tkey, 0.0)))
+            r_i = max(now_i, int(round(eff_ready * scale)))
             s_var = model.NewIntVar(r_i, horizon_i, f"s_{tkey}")
             e_var = model.NewIntVar(r_i, horizon_i, f"e_{tkey}")
             start_vars[tkey] = s_var
@@ -350,8 +362,8 @@ class RollingHorizonCPSATPolicy:
         raw_plan.sort(key=lambda item: (item[0], item[1], item[2]))
         cpsat_actions = [item[3] for item in raw_plan]
 
-        # 在克隆环境试跑完整续排（剩余部分由 MWKR-LWR 接管）与 hint_j 严格对比真实目标 J
-        sim_env = proxy.clone_visible_only()
+        # 在同口径克隆环境试跑完整续排（剩余部分由 MWKR-LWR 接管）与 hint_j 严格对比真实目标 J
+        sim_env = self._clone_for_eval(proxy)
         sim_proxy = VisibleOnlyEnvProxy(sim_env, static_cache=proxy.static_cache)
         valid_prefix: list[dict[str, Any]] = []
         pending = list(cpsat_actions)
@@ -466,7 +478,11 @@ class RollingHorizonCPSATPolicy:
 
 
 class OfflineOracleCPSATPolicy(RollingHorizonCPSATPolicy):
-    """离线全知 CP-SAT 上界基线（600s/条件，显式标注 cpsat_offline_oracle 隔离排名）。"""
+    """在场窗口全知延迟下界 Oracle CP-SAT（600s/条件，显式标注 cpsat_offline_oracle 隔离排名）。
+
+    该求解器在窗口约束建模阶段直接读取完整事件队列中的未来 DISTURBANCE 恢复时刻 R，
+    并通过 _clone_for_eval 全知副本与同口径 MWKR-LWR 热启动进行比较。
+    """
 
     def __init__(self) -> None:
         super().__init__(budget_tier="relaxed", name="Offline-Oracle-CPSAT(600s)")
@@ -474,34 +490,27 @@ class OfflineOracleCPSATPolicy(RollingHorizonCPSATPolicy):
         self.category = "cpsat_offline_oracle"
         self.total_budget_sec = float(cfg.total_budget_sec)
         self.max_call_sec = float(cfg.max_call_sec)
+        self.last_oracle_overrides: dict[str, float] = {}
 
-    def _compute_mwkr_hint(
-        self,
-        proxy: VisibleOnlyEnvProxy,
-    ) -> tuple[float, dict[str, dict[str, Any]], list[dict[str, Any]]]:
-        """离线 Oracle 模式允许在全知克隆环境（保留未揭示扰动）上构造热启动。"""
-        # 仅 Offline Oracle 使用全知副本；Online CP-SAT 绝不覆写此方法
-        sim_env = copy.deepcopy(proxy._env)
-        sim_proxy = VisibleOnlyEnvProxy(sim_env, static_cache=proxy.static_cache)
-        hint_rule = MWKRLWRRule(allow_postpone=True)
-        hint_rule.reset_episode(sim_proxy, seed=43)
-        actions: list[dict[str, Any]] = []
-        while not sim_env._check_terminated():
-            act, _ = hint_rule.select_action(sim_proxy)
-            actions.append(act)
-            _, _, terminated, truncated, _ = sim_env.step(act)
-            if terminated or truncated:
-                break
-        hint_j = float(evaluate_trajectory_objective(sim_env, weights=sim_env.weights).j_total)
-        task_hints = {
-            tkey: {
-                "station": int(task.current_station),
-                "team": tuple(int(w) for w in task.assigned_team),
-                "start": float(task.actual_start),
-                "end": float(task.actual_end),
-                "postponed_from": int(task.base_station) if task.postpone_count > 0 else None,
-            }
-            for tkey, task in sim_env.state.tasks.items()
-            if task.actual_start is not None and task.actual_end is not None
-        }
-        return hint_j, task_hints, actions
+    def _clone_for_eval(self, proxy: VisibleOnlyEnvProxy) -> Any:
+        """离线 Oracle 模式允许返回包含未来扰动事件的全知深拷贝，确保 hint_j 与 sol_j 同口径比较。"""
+        return copy.deepcopy(proxy._env)
+
+    def _oracle_ready_time_overrides(self, proxy: VisibleOnlyEnvProxy) -> dict[str, float]:
+        """扫描全知事件队列中所有有效未来 DISTURBANCE 事件，预先注入各受扰工序的恢复下界 R。"""
+        eq = proxy._env.event_queue
+        overrides: dict[str, float] = {}
+        for ev in eq._heap:
+            if not eq._is_event_valid(ev):
+                continue
+            if ev.event_type != EventType.DISTURBANCE:
+                continue
+            payload = ev.payload or {}
+            rec_time = float(payload.get("recovery_time", 0.0))
+            for raw_tk in payload.get("affected_task_keys", ()):
+                tk = str(raw_tk)
+                prev = overrides.get(tk, 0.0)
+                if rec_time > prev:
+                    overrides[tk] = rec_time
+        self.last_oracle_overrides = dict(overrides)
+        return overrides

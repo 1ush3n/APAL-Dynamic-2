@@ -28,7 +28,8 @@ from apal.baselines_work3.drl.lightning_ppo import (
     Work3RolloutStep,
     _RolloutIndexDataset,
 )
-from apal.baselines_work3.harness import build_work3_env, load_suite_specs
+from apal.baselines_work3.drl.training_scenarios import build_drl_training_specs
+from apal.baselines_work3.harness import build_work3_env
 from apal.baselines_work3.protocol import (
     WORK3_OFFICIAL_WEIGHTS,
     configure_rtx4060_runtime,
@@ -111,7 +112,7 @@ def train_had_drl_two_stage(
     max_env_steps_override: int | None = None,
     rollout_steps_override: int | None = None,
     micro_batch_size_override: int | None = None,
-    suite_name: str = "main_industrial",
+    train_specs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """HAD-DRL 两阶段 Lightning PPO 训练（严格保留低层塑形训练与官方无塑形评测隔离）。"""
     import lightning as L
@@ -156,7 +157,7 @@ def train_had_drl_two_stage(
     micro_bs = int(cfg.ppo.micro_batch_size if micro_batch_size_override is None else micro_batch_size_override)
     shaping_coef = float(cfg.stage5.had_drl.low_shaping_coef)
 
-    specs = list(load_suite_specs(suite_name).values())
+    specs = list(train_specs) if train_specs is not None else build_drl_training_specs(seed=int(seed))
     policy = HADDRLPolicyWrapper(model=model, device=device, deterministic=False)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
