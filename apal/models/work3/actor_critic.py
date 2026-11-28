@@ -481,6 +481,7 @@ class ActorCriticWork3(nn.Module):
         query_injection_scope: str = "all",
         state_fusion: str = LEGACY_FUSION,
         window_gate_mode: str = "none",
+        gate_exploration_temperature: float = 1.0,
     ) -> None:
         super().__init__()
         self.state_dim = state_dim
@@ -510,6 +511,9 @@ class ActorCriticWork3(nn.Module):
         ):
             raise ValueError("窗口摘要要求原融合与QUERY选人注入")
         self.window_gate_mode = window_gate_mode
+        if not math.isfinite(gate_exploration_temperature) or gate_exploration_temperature < 1.0:
+            raise ValueError("门控探索温度必须是至少为 1 的有限实数")
+        self.gate_exploration_temperature = float(gate_exploration_temperature)
         self.query_program = load_condition_program(None if query_program_path is None else Path(query_program_path)) if condition_queries else None
 
         # 图骨干；encoder 保留为旧32维接口的补充状态分支和旧检查点兼容层。
@@ -801,6 +805,11 @@ class ActorCriticWork3(nn.Module):
         """复用既有分支头产生推进门控，保持旧Actor检查点可加载。"""
         zero_task = torch.zeros(self.hidden_dim, dtype=context.dtype, device=context.device)
         return self.branch_head(torch.cat([context, zero_task], dim=-1))
+
+    def _replay_advance_distribution(self, context: torch.Tensor, record: dict[str, Any]) -> Categorical:
+        logits = self._advance_logits(self._window_context(context, record.get("window_gate")))
+        temperature = record.get("gate_exploration_temperature", 1.0)
+        return Categorical(logits=logits if temperature == 1.0 else logits / temperature)
 
     def _window_context(self, context: torch.Tensor, row: torch.Tensor | None) -> torch.Tensor:
         if self.window_gate_mode == "none":
@@ -1130,6 +1139,12 @@ class ActorCriticWork3(nn.Module):
         prob_stay = 1.0
         if snapshot.advance_available:
             advance_logits = self._advance_logits(self._window_context(e_fused, sample_common.get("window_gate")))
+            if (self.training and not deterministic and teacher_action is None
+                    and self.gate_exploration_temperature != 1.0):
+                temperature = self.gate_exploration_temperature
+                sample_common["gate_exploration_temperature"] = temperature
+                sample_common["prob_advance_raw"] = float(torch.softmax(advance_logits, dim=-1)[1].item())
+                advance_logits = advance_logits / temperature
             adv_softmax = torch.softmax(advance_logits, dim=-1)
             prob_stay = float(adv_softmax[0].item())
             prob_advance = float(adv_softmax[1].item())
@@ -1363,6 +1378,11 @@ class ActorCriticWork3(nn.Module):
         time_urgencies = time_urgencies.to(device)
         batch_size = len(sample_records)
         for record in sample_records:
+            if "gate_exploration_temperature" in record:
+                temperature = record["gate_exploration_temperature"]
+                if (not isinstance(temperature, (int, float)) or not math.isfinite(temperature) or temperature < 1.0
+                        or not record.get("advance_available") or not record.get("candidate_task_keys")):
+                    raise ValueError("门控探索只允许在等待和提交均合法的记录上重放")
             if self.condition_queries != (record.get("query_version") == QUERY_VERSION):
                 raise ValueError("PPO记录与Actor的调度条件输入语义不一致")
             if self.condition_queries:
@@ -1416,7 +1436,7 @@ class ActorCriticWork3(nn.Module):
                 continue
 
             if rec.get("action_type") == "advance_to_next_event":
-                dist_advance = Categorical(logits=self._advance_logits(self._window_context(e_ctx, rec.get("window_gate"))))
+                dist_advance = self._replay_advance_distribution(e_ctx, rec)
                 lp_advance = dist_advance.log_prob(torch.as_tensor(1, device=device))
                 parts["advance"] = lp_advance
                 log_probs.append(lp_advance)
@@ -1426,7 +1446,7 @@ class ActorCriticWork3(nn.Module):
             lp_advance = torch.zeros((), device=device)
             ent_advance = torch.zeros((), device=device)
             if rec.get("advance_available", False):
-                dist_advance = Categorical(logits=self._advance_logits(self._window_context(e_ctx, rec.get("window_gate"))))
+                dist_advance = self._replay_advance_distribution(e_ctx, rec)
                 lp_advance = dist_advance.log_prob(torch.as_tensor(0, device=device))
                 parts["advance"] = lp_advance
                 ent_advance = dist_advance.entropy()
