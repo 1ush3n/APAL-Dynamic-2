@@ -163,7 +163,8 @@ class GraphDDQNPolicyAdapter:
         self.model.eval()
         data_cpu, builder = self._cache.build_observation(proxy, include_role_facts=False)
         candidates = extract_macro_candidates(proxy, builder)
-        data_dev = data_cpu.to(self.device)
+        # PyG HeteroData.to() 为原地搬运，先 clone 防止 CPU 缓存图被永久搬上 CUDA
+        data_dev = data_cpu.clone().to(self.device)
 
         with torch.inference_mode(), torch.amp.autocast("cuda", enabled=False):
             h_t, h_w, h_s, g = self.model.encode(data_dev)
@@ -254,7 +255,8 @@ class GraphDDQNAPALAgent:
         """训练探索动作选择：返回真实动作及回放所需变长索引。"""
         data_cpu, builder = self.graph_cache.build_observation(proxy, include_role_facts=False)
         candidates = extract_macro_candidates(proxy, builder)
-        data_dev = data_cpu.to(self.device)
+        # data_cpu 将写入回放池，必须保持 CPU（PyG to() 原地搬运）
+        data_dev = data_cpu.clone().to(self.device)
 
         self.online_net.eval()
         with torch.inference_mode(), torch.amp.autocast("cuda", enabled=False):
@@ -328,7 +330,9 @@ class GraphDDQNAPALAgent:
         total_loss = torch.zeros((), device=self.device, dtype=torch.float32)
 
         for tr in batch:
-            obs_dev = tr.obs_cpu.to(self.device)
+            # 回放池图必须常驻 CPU：clone 后再搬运，避免 PyG to() 原地泄漏到 CUDA
+            obs_dev = tr.obs_cpu.clone().to(self.device)
+            next_dev = None
             with torch.amp.autocast(
                 device_type=self.device.type,
                 dtype=torch.bfloat16 if use_bf16 else torch.float32,
@@ -346,22 +350,28 @@ class GraphDDQNAPALAgent:
                 if tr.done or tr.next_obs_cpu is None or not tr.next_candidates:
                     target_val = torch.tensor(float(tr.reward), device=self.device, dtype=torch.float32)
                 else:
-                    next_dev = tr.next_obs_cpu.to(self.device)
-                    h_t_o, _, h_s_o, g_o = self.online_net.encode(next_dev)
-                    q_next_online = self.online_net.heads.score_macro_candidates(
-                        h_t_o, h_s_o, g_o, tr.next_candidates
-                    )
-                    best_next_idx = int(torch.argmax(q_next_online).item())
+                    next_dev = tr.next_obs_cpu.clone().to(self.device)
+                    with torch.amp.autocast(
+                        device_type=self.device.type,
+                        dtype=torch.bfloat16,
+                        enabled=use_bf16,
+                    ):
+                        h_t_o, _, h_s_o, g_o = self.online_net.encode(next_dev)
+                        q_next_online = self.online_net.heads.score_macro_candidates(
+                            h_t_o, h_s_o, g_o, tr.next_candidates
+                        )
+                        best_next_idx = int(torch.argmax(q_next_online).item())
 
-                    h_t_t, _, h_s_t, g_t = self.target_net.encode(next_dev)
-                    q_next_target = self.target_net.heads.score_macro_candidates(
-                        h_t_t, h_s_t, g_t, tr.next_candidates
-                    )
+                        h_t_t, _, h_s_t, g_t = self.target_net.encode(next_dev)
+                        q_next_target = self.target_net.heads.score_macro_candidates(
+                            h_t_t, h_s_t, g_t, tr.next_candidates
+                        )
                     target_val = float(tr.reward) + self.gamma * q_next_target[best_next_idx].float()
 
             loss_i = F.smooth_l1_loss(q_pred, target_val) / float(len(batch))
             loss_i.backward()
             total_loss = total_loss + loss_i.detach()
+            del obs_dev, next_dev
 
         grad_norm = float(
             torch.nn.utils.clip_grad_norm_(self.online_net.parameters(), max_norm=0.5).detach().item()

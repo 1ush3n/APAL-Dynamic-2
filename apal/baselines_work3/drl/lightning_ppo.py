@@ -215,7 +215,8 @@ class Work3BaselinePPOLightningModule(L.LightningModule):
 
         for idx in step_indices:
             st = self._rollout_steps[idx]
-            obs_dev = st.obs_cpu.to(dev)
+            # 轨迹缓冲图必须常驻 CPU：clone 后再搬运，避免 PyG to() 原地泄漏到 CUDA
+            obs_dev = st.obs_cpu.clone().to(dev)
             with torch.amp.autocast(
                 device_type=dev.type,
                 dtype=torch.bfloat16 if amp_enabled else torch.float32,
@@ -322,7 +323,8 @@ class Work3DRLPolicyWrapper:
         candidates = extract_macro_candidates(proxy, builder)
         model_dev = next(self.model.parameters()).device
         self.device = model_dev
-        data_dev = data_cpu.to(model_dev)
+        # data_cpu 将写入轨迹缓冲，必须保持 CPU（PyG to() 原地搬运）
+        data_dev = data_cpu.clone().to(model_dev)
 
         with torch.inference_mode(), torch.amp.autocast("cuda", enabled=False):
             h_t, h_w, h_s, g = self.model.encode(data_dev)

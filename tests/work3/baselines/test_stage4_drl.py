@@ -117,3 +117,96 @@ def test_stage4_cli_phase_full_and_seeds_verify_only(tmp_path: Path) -> None:
     assert [entry["phase"] for entry in summary] == ["phase_a", "phase_b"]
     assert summary[0]["end_env_steps"] == 16
     assert summary[1]["start_env_steps"] == 16 and summary[1]["end_env_steps"] == 32
+
+
+
+def _graph_device(graph: object) -> str:
+    return str(graph["task"].x.device.type)  # type: ignore[index]
+
+
+def test_stage4_replay_and_rollout_graphs_stay_on_cpu_after_update() -> None:
+    """回归：PyG HeteroData.to() 为原地搬运，采样/更新后回放池与轨迹缓冲图必须仍驻留 CPU。"""
+    import random
+
+    import lightning as L
+    from torch.utils.data import DataLoader
+
+    from apal.baselines_work3.drl.common_heads import extract_macro_candidates
+    from apal.baselines_work3.drl.graph_ddqn import DDQNTransition, GraphDDQNAPALAgent
+    from apal.baselines_work3.drl.lightning_ppo import (
+        Work3BaselinePPOLightningModule,
+        _RolloutIndexDataset,
+        build_drl_model,
+        collect_ppo_rollout,
+    )
+    from apal.baselines_work3.harness import build_work3_env
+    from apal.baselines_work3.protocol import WORK3_OFFICIAL_WEIGHTS
+    from apal.baselines_work3.visible_wrapper import VisibleOnlyEnvProxy
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    specs = build_drl_training_specs(seed=43, num_scenarios_per_base=1)
+    rng = random.Random(43)
+
+    # ---------- Graph-DDQN：选动作 -> 入池 -> 采样更新 ----------
+    agent = GraphDDQNAPALAgent(hidden_dim=16, num_layers=1, num_heads=2, buffer_capacity=16, device=device)
+    env = build_work3_env(specs[0], weights=WORK3_OFFICIAL_WEIGHTS)
+    proxy = VisibleOnlyEnvProxy(env)
+    for _ in range(4):
+        action, obs_cpu, cands, c_idx, w_steps = agent.select_training_action(proxy, epsilon=0.5, rng=rng)
+        assert _graph_device(obs_cpu) == "cpu"  # 入池前即为 CPU（防 select_training_action 原地泄漏）
+        prev_cost = float(env.cumulative_cost)
+        _, _, terminated, truncated, _ = env.step(action)
+        done = bool(terminated or truncated)
+        next_obs_cpu, next_cands = None, []
+        if not done:
+            proxy = VisibleOnlyEnvProxy(env)
+            next_obs_cpu, next_builder = agent.graph_cache.build_observation(proxy, include_role_facts=False)
+            next_cands = extract_macro_candidates(proxy, next_builder)
+        agent.replay.push(
+            DDQNTransition(
+                obs_cpu=obs_cpu,
+                candidates=cands,
+                chosen_macro_idx=c_idx,
+                worker_steps=w_steps,
+                reward=-(float(env.cumulative_cost) - prev_cost),
+                next_obs_cpu=next_obs_cpu,
+                next_candidates=next_cands,
+                done=done,
+            )
+        )
+        if done:
+            break
+
+    batch = agent.replay.sample(len(agent.replay), rng)
+    assert any(tr.next_obs_cpu is not None for tr in batch)
+    metrics = agent.train_step(batch)
+    assert torch.isfinite(torch.tensor(metrics["loss"]))
+    for tr in batch:
+        assert _graph_device(tr.obs_cpu) == "cpu"
+        if tr.next_obs_cpu is not None:
+            assert _graph_device(tr.next_obs_cpu) == "cpu"
+
+    # ---------- Lightning-PPO：采样轨迹 -> 单 epoch 更新 ----------
+    model = build_drl_model("l2d_ppo", hidden_dim=16, num_layers=1).to(device)
+    policy = Work3DRLPolicyWrapper(name="leak_test", model=model, device=device, deterministic=False)
+    probe_proxy = VisibleOnlyEnvProxy(build_work3_env(specs[0], weights=WORK3_OFFICIAL_WEIGHTS))
+    probe_obs = policy.select_action_with_trace(probe_proxy, deterministic=False)[2]
+    assert _graph_device(probe_obs) == "cpu"  # 防 select_action_with_trace 原地泄漏
+
+    buf, _ = collect_ppo_rollout(policy=policy, specs=specs, num_steps=4)
+    module = Work3BaselinePPOLightningModule(model=model, grad_accum_steps=1, use_bf16=(device.type == "cuda"))
+    module.bind_rollout(buf.steps)
+    loader = DataLoader(_RolloutIndexDataset(list(range(len(buf)))), batch_size=len(buf), shuffle=False, num_workers=0)
+    trainer = L.Trainer(
+        max_epochs=1,
+        accelerator="gpu" if device.type == "cuda" else "cpu",
+        devices=1,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+    trainer.fit(module, train_dataloaders=loader)
+    assert module.optimization_updates >= 1
+    for st in buf.steps:
+        assert _graph_device(st.obs_cpu) == "cpu"
