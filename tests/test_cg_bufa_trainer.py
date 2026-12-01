@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 
+import pytest
 import torch
 
 from apal.ns_cp.cg_bufa_trainer import (
@@ -13,7 +14,11 @@ from apal.ns_cp.cg_bufa_trainer import (
     pcgrad_project,
     split_actor_param_groups,
 )
-from scripts.work3.run_cg_bufa_train_and_eval import main as cg_bufa_main
+from scripts.work3.run_cg_bufa_train_and_eval import (
+    ROOT as REPO_ROOT,
+    _validate_out_dir_whitelist,
+    main as cg_bufa_main,
+)
 
 
 def test_param_groups_completeness_and_stage1_strict_freeze(tmp_path: Path) -> None:
@@ -190,3 +195,61 @@ def test_cg_bufa_and_e2e_smoke_end_to_end_and_resume(tmp_path: Path) -> None:
             t2.load_checkpoint(ckpt_path, restore_rng=True)
             assert t2.env_steps == 256
             assert t2._current_stage == 2
+
+
+def test_stage2_task_head_zero_postpone_grounding_and_out_dir_whitelist(tmp_path: Path) -> None:
+    """验证 Stage 2 混合安全/陷阱候选时 _compute_grounding_loss 为 task_score_fc 产生有限正损失与非零梯度，并校验白名单。"""
+    cfg = CGBUFAConfig(
+        mode="cg_bufa",
+        seed=43,
+        total_env_steps=64,
+        stage1_ratio=0.5,
+        grounding_coef_stage2=0.0,  # 置零底层系数，独立验证 task_grounding_coef_stage2 不受底层衰减影响
+        task_grounding_coef_stage2=0.50,
+        rollout_steps=32,
+        ppo_epochs=1,
+        minibatch_size=8,
+    )
+    trainer = CGBUFATrainer(cfg, out_dir=tmp_path / "stage2_task_grounding")
+    items = trainer.collect_rollout(32)
+    multi_cand_items = [
+        it
+        for it in items
+        if it.record_cpu.get("action_type") == "schedule"
+        and it.target_branch is not None
+        and len(it.record_cpu.get("candidate_branch_masks", ())) >= 2
+    ]
+    assert multi_cand_items, "采样轨迹中未找到至少含 2 个候选工序的 schedule 决策步"
+    sample = multi_cand_items[0]
+    n_cand = len(sample.record_cpu["candidate_branch_masks"])
+    # 构造同时包含 can_reserve=True（安全）与 can_reserve=False（陷阱）的混合掩码
+    mixed_masks = tuple((i % 2 == 0, True) for i in range(n_cand))
+    sample.record_cpu["candidate_branch_masks"] = mixed_masks
+
+    # 1. Stage 1：upper 冻结，不计算上层 task_head 接地项
+    trainer.actor.zero_grad(set_to_none=True)
+    loss_s1 = trainer._compute_grounding_loss([sample])
+    assert math.isfinite(float(loss_s1.item()))
+    for p in trainer.actor.task_score_fc.parameters():
+        assert p.requires_grad is False
+        assert p.grad is None
+
+    # 2. Stage 2：解冻后，_compute_grounding_loss 产生有限正损失且 task_score_fc 获得非零梯度
+    trainer.env_steps = trainer.stage1_end_steps
+    trainer._maybe_transition_to_stage2()
+    assert trainer._current_stage == 2
+
+    trainer.actor.zero_grad(set_to_none=True)
+    loss_s2 = trainer._compute_grounding_loss([sample])
+    val_s2 = float(loss_s2.detach().item())
+    assert math.isfinite(val_s2) and val_s2 > 0.0
+    loss_s2.backward()
+    fc_grads = [p.grad for p in trainer.actor.task_score_fc.parameters()]
+    assert all(g is not None and torch.isfinite(g).all() for g in fc_grads)
+    assert any(float(g.abs().sum().item()) > 0.0 for g in fc_grads if g is not None)
+
+    # 3. 输出路径白名单防呆校验：runs/ 下非 work3_baselines 立刻报错，白名单内放行
+    with pytest.raises(ValueError, match="runs/work3_baselines/"):
+        _validate_out_dir_whitelist(REPO_ROOT / "runs" / "work3_cg_bufa_3b" / "bad_run")
+    _validate_out_dir_whitelist(REPO_ROOT / "runs" / "work3_baselines" / "cg_bufa_3b" / "good_run")
+    _validate_out_dir_whitelist(tmp_path / "outside_runs_ok")

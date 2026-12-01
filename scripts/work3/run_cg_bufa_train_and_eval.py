@@ -87,6 +87,19 @@ print(json.dumps(results, ensure_ascii=False))
     }
 
 
+def _validate_out_dir_whitelist(out_dir: Path) -> None:
+    """校验 runs/ 下的输出目录必须位于 runs/work3_baselines/ 白名单内，避免破坏 IntegrityGuard。"""
+    resolved = out_dir.resolve()
+    runs_root = (ROOT / "runs").resolve()
+    allowed_root = (ROOT / "runs" / "work3_baselines").resolve()
+    if (resolved == runs_root or resolved.is_relative_to(runs_root)) and not (
+        resolved == allowed_root or resolved.is_relative_to(allowed_root)
+    ):
+        raise ValueError(
+            "runs/ 下的输出目录必须位于 runs/work3_baselines/ 内以符合 IntegrityGuard 只读保护"
+        )
+
+
 def _agg(rows: list[dict[str, Any]], suite: str, scale: str | None) -> dict[str, float] | None:
     sub = [r for r in rows if r["suite"] == suite and (scale is None or str(r["dataset_scale"]) == scale)]
     if not sub:
@@ -121,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.out_dir is not None
         else ROOT / "runs" / "work3_baselines" / "cg_bufa_runs" / f"{args.mode}_s{args.seed}_{total_steps}"
     )
+    _validate_out_dir_whitelist(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     guard = IntegrityGuard()

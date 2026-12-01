@@ -75,6 +75,7 @@ class CGBUFAConfig:
     ent_coef_end: float = 0.002
     grounding_coef_stage1: float = 0.50
     grounding_coef_stage2: float = 0.05
+    task_grounding_coef_stage2: float = 0.50
     stage1_upper_temp: float = 1.50
     stage2_warmup_updates: int = 10
     rollout_steps: int = 256
@@ -92,6 +93,8 @@ class CGBUFAConfig:
             raise ValueError("stage1_ratio 必须在 [0, 1] 内")
         if float(self.reg_lambda) < 0.0:
             raise ValueError("reg_lambda 不得为负")
+        if float(self.task_grounding_coef_stage2) < 0.0:
+            raise ValueError("task_grounding_coef_stage2 不得为负")
 
 
 def split_actor_param_groups(actor: ActorCriticWork3) -> dict[str, list[nn.Parameter]]:
@@ -544,8 +547,15 @@ class CGBUFATrainer:
         self,
         batch: Sequence[_RolloutItem],
     ) -> torch.Tensor:
-        """计算 NS-CP 物理接地辅助损失（branch_head 零后移对齐 + worker_head 前沿最优班组集合对齐）。"""
-        losses: list[torch.Tensor] = []
+        """计算 NS-CP 物理接地加权损失（底层 branch/worker 对齐 + Stage 2 上层 task_head 零被迫后移边界对齐）。"""
+        lower_coef = self._current_grounding_coef()
+        task_coef = (
+            float(self.config.task_grounding_coef_stage2)
+            if (self.config.mode == "cg_bufa" and self._current_stage == 2)
+            else 0.0
+        )
+        lower_losses: list[torch.Tensor] = []
+        task_losses: list[torch.Tensor] = []
         for it in batch:
             rec = it.record_cpu
             if rec.get("action_type") != "schedule" or it.target_branch is None:
@@ -565,53 +575,70 @@ class CGBUFATrainer:
             chosen_task_embed = cand_embed[task_idx]
 
             # 1. branch_head 零后移物理对齐（can_reserve=True -> 0, False -> 1）
-            b_logits = self.actor.branch_head(torch.cat([e_ctx, chosen_task_embed], dim=-1))
-            b_target = torch.tensor(int(it.target_branch), dtype=torch.long, device=self.device)
-            losses.append(F.cross_entropy(b_logits.unsqueeze(0), b_target.unsqueeze(0)))
+            if lower_coef > 0.0:
+                b_logits = self.actor.branch_head(torch.cat([e_ctx, chosen_task_embed], dim=-1))
+                b_target = torch.tensor(int(it.target_branch), dtype=torch.long, device=self.device)
+                lower_losses.append(F.cross_entropy(b_logits.unsqueeze(0), b_target.unsqueeze(0)))
 
-            # 2. worker_head 与 NS-CP project_frontier.best_team 的置换不变集合对数似然对齐
-            if (
-                it.frontier_worker_indices
-                and rec.get("branch") == int(ActionBranch.STATION_EXECUTE)
-                and rec.get("query_worker_features")
-                and rec.get("worker_valid_masks")
-            ):
-                num_st = int(rec["num_st_workers"])
-                w_node_ids = rec.get("worker_node_indices", ())
-                w_bias = (
-                    self.actor.worker_graph_score(
-                        worker_nodes[torch.as_tensor(w_node_ids, device=self.device)]
-                    ).squeeze(-1)
-                    if (worker_nodes is not None and w_node_ids)
-                    else None
-                )
-                empty_mask = torch.zeros(self.actor.max_station_workers, dtype=torch.float32, device=self.device)
-                w_logits = self.actor._worker_logits(
-                    e_ctx,
-                    chosen_task_embed,
-                    empty_mask,
-                    rec["query_worker_features"][0],
-                    w_bias,
-                    num_st,
-                )
-                valid_mask = torch.as_tensor(
-                    rec["worker_valid_masks"][0], dtype=torch.bool, device=self.device
-                )
-                w_logits = self.actor._apply_worker_selection_mask(
-                    w_logits, valid_mask, task_key=str(rec["task_key"]), step_index=0
-                )
-                log_probs_w = F.log_softmax(w_logits, dim=-1)
-                legal_targets = [idx for idx in it.frontier_worker_indices if bool(valid_mask[idx])]
-                if legal_targets:
-                    target_lps = log_probs_w[torch.as_tensor(legal_targets, device=self.device)]
-                    # 集合概率 P(w in T^*) = sum_{w in T^*} p(w) 的负对数似然
-                    set_nll = -torch.logsumexp(target_lps, dim=0)
-                    losses.append(set_nll)
+                # 2. worker_head 与 NS-CP project_frontier.best_team 的置换不变集合对数似然对齐
+                if (
+                    it.frontier_worker_indices
+                    and rec.get("branch") == int(ActionBranch.STATION_EXECUTE)
+                    and rec.get("query_worker_features")
+                    and rec.get("worker_valid_masks")
+                ):
+                    num_st = int(rec["num_st_workers"])
+                    w_node_ids = rec.get("worker_node_indices", ())
+                    w_bias = (
+                        self.actor.worker_graph_score(
+                            worker_nodes[torch.as_tensor(w_node_ids, device=self.device)]
+                        ).squeeze(-1)
+                        if (worker_nodes is not None and w_node_ids)
+                        else None
+                    )
+                    empty_mask = torch.zeros(self.actor.max_station_workers, dtype=torch.float32, device=self.device)
+                    w_logits = self.actor._worker_logits(
+                        e_ctx,
+                        chosen_task_embed,
+                        empty_mask,
+                        rec["query_worker_features"][0],
+                        w_bias,
+                        num_st,
+                    )
+                    valid_mask = torch.as_tensor(
+                        rec["worker_valid_masks"][0], dtype=torch.bool, device=self.device
+                    )
+                    w_logits = self.actor._apply_worker_selection_mask(
+                        w_logits, valid_mask, task_key=str(rec["task_key"]), step_index=0
+                    )
+                    log_probs_w = F.log_softmax(w_logits, dim=-1)
+                    legal_targets = [idx for idx in it.frontier_worker_indices if bool(valid_mask[idx])]
+                    if legal_targets:
+                        target_lps = log_probs_w[torch.as_tensor(legal_targets, device=self.device)]
+                        # 集合概率 P(w in T^*) = sum_{w in T^*} p(w) 的负对数似然
+                        set_nll = -torch.logsumexp(target_lps, dim=0)
+                        lower_losses.append(set_nll)
+
+            # 3. Stage 2 上层 task_head 零被迫后移违约边界接地（仅混合安全/陷阱候选步触发，独立加权）
+            if task_coef > 0.0:
+                branch_masks = rec.get("candidate_branch_masks")
+                if branch_masks and len(branch_masks) == int(cand_embed.size(0)):
+                    trap_flags = [not bool(m[0]) for m in branch_masks]
+                    if any(trap_flags) and not all(trap_flags):
+                        task_logits = self.actor._task_logits(
+                            e_ctx, cand_embed, rec.get("window_tasks")
+                        )
+                        trap_mask = torch.tensor(trap_flags, dtype=torch.bool, device=self.device)
+                        p_trap = F.softmax(task_logits.float(), dim=-1)[trap_mask].sum()
+                        task_losses.append(-torch.log((1.0 - p_trap).clamp(min=1e-6)))
             del gs_dev
 
-        if not losses:
-            return torch.zeros((), device=self.device, dtype=torch.float32)
-        return torch.stack(losses).mean()
+        total = torch.zeros((), device=self.device, dtype=torch.float32)
+        if lower_losses and lower_coef > 0.0:
+            total = total + lower_coef * torch.stack(lower_losses).mean()
+        if task_losses and task_coef > 0.0:
+            total = total + task_coef * torch.stack(task_losses).mean()
+        return total
 
     def _measure_dormant_ratio(self, sample_items: Sequence[_RolloutItem]) -> float:
         """统计关键线性层后 LeakyReLU 休眠神经元占比（均值绝对激活 < 0.01 * 层均值）。"""
@@ -730,9 +757,16 @@ class CGBUFATrainer:
                     loss_tot, loss_up, loss_lo, val_loss, ent_mean = (
                         self._compute_batch_upper_lower_ppo_losses(batch)
                     )
+                    need_grounding = self.config.mode == "cg_bufa" and (
+                        grounding_coef > 0.0
+                        or (
+                            self._current_stage == 2
+                            and float(self.config.task_grounding_coef_stage2) > 0.0
+                        )
+                    )
                     grd_loss = (
                         self._compute_grounding_loss(batch)
-                        if grounding_coef > 0.0
+                        if need_grounding
                         else torch.zeros((), device=self.device, dtype=torch.float32)
                     )
                     reg_loss = (
@@ -796,7 +830,7 @@ class CGBUFATrainer:
                         pol_used
                         + self.config.vf_coef * val_loss
                         - ent_coef * ent_mean
-                        + grounding_coef * grd_loss
+                        + grd_loss
                         + reg_loss
                     )
                     total_loss.backward()
