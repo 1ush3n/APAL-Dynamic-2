@@ -17,7 +17,7 @@ from apal.envs.work3.core_types import TaskStatus
 if TYPE_CHECKING:
     from apal.envs.work3.environment import AirLineEnvWork3
     from apal.envs.work3.scheduling_queries import CompletionTable
-    from apal.envs.work3.query_program import ConditionProgram
+    from apal.envs.work3.query_program import ConditionProgram, LazyCompletionTable
     from apal.envs.work3.scheduling_queries import ScheduleCondition
     from apal.envs.work3.window_summary import WindowSummary
     from apal.models.work3.graph_builder import MultiAircraftGraphBuilder
@@ -98,7 +98,7 @@ class DecisionSnapshot:
     candidate_aircraft_ids: tuple[int, ...] = ()
     candidate_station_ids: tuple[int, ...] = ()
     next_cycle_station_mask: tuple[bool, ...] = ()
-    query_tables: tuple[CompletionTable, ...] = ()
+    query_tables: tuple[CompletionTable | LazyCompletionTable, ...] = ()
     query_version: str | None = None
     query_program_hashes: tuple[str, ...] = ()
     window_summary: WindowSummary | None = None
@@ -260,6 +260,16 @@ def worker_completion_mask(
     return tuple(values)
 
 
+def validate_lazy_worker_only_for_actor(actor: object) -> None:
+    """校验 Actor 是否满足开启单工序惰性查询的安全前提（绝不污染 scope='all' 或窗口摘要）。"""
+    if not getattr(actor, "condition_queries", False):
+        raise ValueError("lazy_worker_only 仅支持启用 condition_queries 的模型")
+    if getattr(actor, "query_injection_scope", "all") != "worker":
+        raise ValueError("lazy_worker_only 仅允许在 query_injection_scope == 'worker' 时启用")
+    if getattr(actor, "window_gate_mode", "none") == "shared_summary":
+        raise ValueError("lazy_worker_only 与 include_window_summary 互斥")
+
+
 def build_decision_snapshot(
     env: AirLineEnvWork3,
     graph_builder: MultiAircraftGraphBuilder,
@@ -275,8 +285,11 @@ def build_decision_snapshot(
     query_program: ConditionProgram | None = None,
     include_dcp_facts: bool = False,
     include_window_summary: bool = False,
+    lazy_worker_only: bool = False,
 ) -> DecisionSnapshot:
     """由CPU环境进程或兼容入口构造一致的策略决策快照。"""
+    if lazy_worker_only and include_window_summary:
+        raise ValueError("lazy_worker_only 与 include_window_summary 互斥")
     from apal.models.work3.actor_critic import extract_candidate_task_features
     from apal.models.work3.graph_builder import GRAPH_FEATURE_VERSION
 
@@ -329,7 +342,7 @@ def build_decision_snapshot(
         from apal.envs.work3.query_program import load_condition_program
         from apal.models.work3.actor_critic import extract_compact_state_features
         program = query_program if query_program is not None else load_condition_program()
-        query_tables = program.execute_candidates(env, candidate_keys)
+        query_tables = program.execute_candidates(env, candidate_keys, lazy_worker_only=lazy_worker_only)
         program_hashes = (program.fingerprint,)
         query_version = QUERY_VERSION
         estimated_cmax = None

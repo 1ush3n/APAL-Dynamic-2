@@ -551,6 +551,11 @@ def train_graph_ddqn_two_stage(
         if torch.cuda.is_available()
         else 0.0
     )
+    peak_vram_reserved = (
+        float(torch.cuda.max_memory_reserved() / (1024.0 * 1024.0))
+        if torch.cuda.is_available()
+        else 0.0
+    )
     return {
         "algo": "graph_ddqn",
         "phase": phase,
@@ -561,5 +566,6 @@ def train_graph_ddqn_two_stage(
         "mean_loss": float(sum(loss_history) / max(1, len(loss_history))),
         "checkpoint": str(saved_pt),
         "peak_vram_mb": peak_vram,
+        "peak_vram_reserved_mb": peak_vram_reserved,
         "agent": agent,
     }

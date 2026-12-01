@@ -16,6 +16,88 @@ if TYPE_CHECKING:
     from apal.envs.work3.environment import AirLineEnvWork3
 
 PROGRAM_VERSION = "work3_query_plan_v2"
+_LAZY_UNKNOWN_CONDITION = ScheduleCondition(QueryStatus.UNKNOWN)
+
+
+class LazyCompletionTable:
+    """只读按需物化的 CompletionTable 轻量代理（生命周期限于单步 CPU 快照）。"""
+
+    __slots__ = ("task_key", "_env", "_query", "_in_scope", "_skip_task_level_best", "_cached")
+
+    def __init__(
+        self,
+        task_key: str,
+        env: AirLineEnvWork3,
+        query: SchedulingQueries,
+        *,
+        in_scope: bool,
+        skip_task_level_best: bool = True,
+    ) -> None:
+        self.task_key = str(task_key)
+        self._env = env
+        self._query = query
+        self._in_scope = bool(in_scope)
+        self._skip_task_level_best = bool(skip_task_level_best)
+        self._cached: CompletionTable | None = None
+
+    def materialize(self) -> CompletionTable:
+        """按需物化并缓存真实 CompletionTable；同一快照内最多调用一次 completions()。"""
+        if self._cached is None:
+            if self._in_scope:
+                self._cached = self._query.completions(self.task_key)
+            else:
+                task = self._env.state.tasks[self.task_key]
+                self._cached = CompletionTable(
+                    self.task_key,
+                    (),
+                    ScheduleCondition(QueryStatus.UNKNOWN, reasons=("outside_program_scope",)),
+                    tuple(self._env.valid_team_completion_workers(task, [])),
+                    task.demand,
+                )
+        return self._cached
+
+    def best(self, *args: Any, **kwargs: Any) -> ScheduleCondition:
+        """无参且启用 skip_task_level_best 时直接返回 UNKNOWN，带参调用先物化再委托。"""
+        if self._skip_task_level_best and len(args) == 0 and not kwargs:
+            return _LAZY_UNKNOWN_CONDITION
+        return self.materialize().best(*args, **kwargs)
+
+    def worker_features(
+        self,
+        worker_ids: tuple[int, ...],
+        prefix: tuple[int, ...],
+        now: float,
+        h0: float,
+        width: int,
+    ) -> Any:
+        return self.materialize().worker_features(worker_ids, prefix, now, h0, width)
+
+    @property
+    def entries(self) -> tuple[tuple[ScheduleCondition, ScheduleCondition], ...]:
+        return self.materialize().entries
+
+    @property
+    def unavailable(self) -> ScheduleCondition:
+        return self.materialize().unavailable
+
+    @property
+    def fallback(self) -> ScheduleCondition:
+        return self.materialize().unavailable
+
+    @property
+    def eligible_worker_ids(self) -> tuple[int, ...]:
+        return self.materialize().eligible_worker_ids
+
+    @property
+    def eligible_workers(self) -> tuple[int, ...]:
+        return self.materialize().eligible_worker_ids
+
+    @property
+    def demand(self) -> int:
+        return self.materialize().demand
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.materialize(), name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +122,13 @@ class ConditionProgram:
         """每次绑定飞机—工序实例；只读最新事实，不保存编译时日历值。"""
         return self.execute_candidates(env, (candidate_key,))[0]
 
-    def execute_candidates(self, env: AirLineEnvWork3, candidates: tuple[str, ...]) -> tuple[CompletionTable, ...]:
+    def execute_candidates(
+        self,
+        env: AirLineEnvWork3,
+        candidates: tuple[str, ...],
+        *,
+        lazy_worker_only: bool = False,
+    ) -> tuple[CompletionTable | LazyCompletionTable, ...]:
         """对象/关系/条件只决定检索范围；未检索候选返回未知，不修改动作合法掩码。"""
         for key in candidates:
             if key not in env.state.tasks:
@@ -73,6 +161,22 @@ class ConditionProgram:
                     return bool(value) != step.negate
                 selected = {key for key in selected if matches(key)}
         query = SchedulingQueries(env)
+        if lazy_worker_only:
+            lazy_results: list[LazyCompletionTable] = []
+            for key in candidates:
+                task = env.state.tasks[key]
+                if task.task_key != f"{task.aircraft_id}_{task.task_id}":
+                    raise ValueError("查询对象的飞机—工序身份不一致")
+                lazy_results.append(
+                    LazyCompletionTable(
+                        key,
+                        env,
+                        query,
+                        in_scope=(key in selected),
+                        skip_task_level_best=True,
+                    )
+                )
+            return tuple(lazy_results)
         results: list[CompletionTable] = []
         for key in candidates:
             task = env.state.tasks[key]

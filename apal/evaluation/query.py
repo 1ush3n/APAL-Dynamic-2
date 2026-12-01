@@ -27,11 +27,19 @@ from apal.utils.work3.trajectory_feasibility import check_environment_trajectory
 def evaluate_query_trajectory(
     env: AirLineEnvWork3, actor: ActorCriticWork3, *, scenario: dict[str, Any] | None = None,
     max_decisions: int, max_wall_seconds: float | None = None, amp_dtype: str = "fp32",
-    reset: bool = True,
+    reset: bool = True, lazy_worker_only: bool = False,
 ) -> dict[str, Any]:
     """默认从零评估；reset=False继承现场，以初始费用为基准核对后续增量。"""
     if not actor.condition_queries or type(max_decisions) is not int or max_decisions < 1:
         raise ValueError("评估要求QUERY Actor及正整数决策预算")
+    if lazy_worker_only:
+        from apal.envs.work3.decision_snapshot import (
+            build_decision_snapshot,
+            validate_lazy_worker_only_for_actor,
+        )
+        from apal.models.work3.actor_critic import DCP_ROUTE1
+
+        validate_lazy_worker_only_for_actor(actor)
     if max_wall_seconds is not None and (not math.isfinite(max_wall_seconds) or max_wall_seconds <= 0):
         raise ValueError("时间预算必须为正有限数")
     device = next(actor.parameters()).device
@@ -63,7 +71,25 @@ def evaluate_query_trajectory(
             if max_wall_seconds is not None and time.monotonic() - started >= max_wall_seconds:
                 reason = "time_budget"
                 break
-            snapshot = actor.make_decision_snapshot(env, torch.zeros(32), torch.zeros(2), episode_index=int(env.step_count))
+            if lazy_worker_only:
+                snapshot = build_decision_snapshot(
+                    env,
+                    actor._get_graph_builder(env),
+                    torch.zeros(32),
+                    torch.zeros(2),
+                    worker_id=0,
+                    episode_id=-1,
+                    episode_index=int(env.step_count),
+                    estimated_cmax=None,
+                    allow_postpone=True,
+                    condition_queries=actor.condition_queries,
+                    query_program=actor.query_program,
+                    include_dcp_facts=actor.state_fusion == DCP_ROUTE1,
+                    include_window_summary=False,
+                    lazy_worker_only=True,
+                )
+            else:
+                snapshot = actor.make_decision_snapshot(env, torch.zeros(32), torch.zeros(2), episode_index=int(env.step_count))
             with torch.amp.autocast(device_type=device.type, dtype=dtype, enabled=dtype is not None):
                 action, _, _, _ = actor.select_snapshot(snapshot, deterministic=True)
             _, _, terminated, truncated, info = env.step(action)
@@ -110,8 +136,13 @@ def evaluate_query_trajectory(
 def evaluate_query_instances(
     manifest: Path, actor: ActorCriticWork3, *, split: str, weights: ObjectiveWeights,
     max_decisions: int, max_wall_seconds: float | None = None, amp_dtype: str = "fp32",
+    lazy_worker_only: bool = False,
 ) -> dict[str, Any]:
     """公开清单逐例评估；证书与最优值不进入环境或策略，失败保留原报告。"""
+    if lazy_worker_only:
+        from apal.envs.work3.decision_snapshot import validate_lazy_worker_only_for_actor
+
+        validate_lazy_worker_only_for_actor(actor)
     instances = load_work3_episode_manifest(manifest, split=split)
     device = next(actor.parameters()).device
     if device.type == "cuda":
@@ -122,7 +153,8 @@ def evaluate_query_instances(
             raw_data_path=Path(instance["raw_data"]), worker_pool_path=Path(instance["worker_pool"]),
             weights=weights, **instance["env_config"])
         report = evaluate_query_trajectory(env, actor, scenario=instance["scenario"],
-            max_decisions=max_decisions, max_wall_seconds=max_wall_seconds, amp_dtype=amp_dtype)
+            max_decisions=max_decisions, max_wall_seconds=max_wall_seconds, amp_dtype=amp_dtype,
+            lazy_worker_only=lazy_worker_only)
         report.update({key: instance[key] for key in ("instance_id", "parent_group", "family", "split", "public_sha256")})
         results.append(report)
     return {"manifest": str(Path(manifest).resolve()), "manifest_sha256": hashlib.sha256(Path(manifest).read_bytes()).hexdigest(),

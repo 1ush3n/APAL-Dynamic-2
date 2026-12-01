@@ -170,6 +170,7 @@ class FrozenActorPolicyAdapter:
         actor: Any,
         deterministic: bool = True,
         amp_dtype: str = "fp32",
+        lazy_worker_only: bool = False,
     ) -> None:
         self.name = str(name)
         self.category = category
@@ -177,6 +178,11 @@ class FrozenActorPolicyAdapter:
         self.actor = actor
         self.deterministic = bool(deterministic)
         self.amp_dtype = str(amp_dtype)
+        self.lazy_worker_only = bool(lazy_worker_only)
+        if self.lazy_worker_only:
+            from apal.envs.work3.decision_snapshot import validate_lazy_worker_only_for_actor
+
+            validate_lazy_worker_only_for_actor(self.actor)
         self.actor.eval()
 
     def reset_episode(
@@ -196,7 +202,11 @@ class FrozenActorPolicyAdapter:
         t0 = perf_counter()
         device = next(self.actor.parameters()).device
         use_bf16 = self.amp_dtype.lower() in ("bf16", "bfloat16") and device.type == "cuda"
-        snapshot = proxy.build_model_snapshot(self.actor, allow_postpone=True)
+        snapshot = proxy.build_model_snapshot(
+            self.actor,
+            allow_postpone=True,
+            lazy_worker_only=self.lazy_worker_only,
+        )
         with torch.inference_mode():
             with torch.amp.autocast(
                 device_type=device.type,

@@ -221,9 +221,35 @@ class VisibleOnlyEnvProxy:
         actor: Any,
         *,
         allow_postpone: bool = True,
+        lazy_worker_only: bool = False,
     ) -> Any:
         """为神经网络策略构造只读 CPU DecisionSnapshot（不泄露未揭示未来扰动）。"""
         import torch
+
+        if lazy_worker_only:
+            from apal.envs.work3.decision_snapshot import (
+                build_decision_snapshot,
+                validate_lazy_worker_only_for_actor,
+            )
+            from apal.models.work3.actor_critic import DCP_ROUTE1
+
+            validate_lazy_worker_only_for_actor(actor)
+            return build_decision_snapshot(
+                self._env,
+                actor._get_graph_builder(self._env),
+                torch.zeros(32),
+                torch.zeros(2),
+                worker_id=0,
+                episode_id=-1,
+                episode_index=int(self._env.step_count),
+                estimated_cmax=None,
+                allow_postpone=allow_postpone,
+                condition_queries=actor.condition_queries,
+                query_program=actor.query_program,
+                include_dcp_facts=actor.state_fusion == DCP_ROUTE1,
+                include_window_summary=False,
+                lazy_worker_only=True,
+            )
 
         return actor.make_decision_snapshot(
             self._env,
