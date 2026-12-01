@@ -9,12 +9,30 @@ from apal.ns_cp.meta import (
     NSCPInterface,
     PhysicalTension,
 )
+from apal.ns_cp.micro_exact import (
+    MicroExactCPSATSolver,
+    MicroExactSolveResult,
+    MicroExactWrapperPolicy,
+)
+from apal.ns_cp.trigger import (
+    BudgetSLAConfig,
+    DualChannelBudgetGate,
+    SLA_QUALITY,
+    SLA_REALTIME,
+)
 
 __all__ = [
     "APALConstraintPlugin",
+    "BudgetSLAConfig",
     "ConflictSubgraph",
     "ConstraintDomainPlugin",
+    "DualChannelBudgetGate",
     "FrontierProjection",
+    "MicroExactCPSATSolver",
+    "MicroExactSolveResult",
+    "MicroExactWrapperPolicy",
     "NSCPInterface",
     "PhysicalTension",
+    "SLA_QUALITY",
+    "SLA_REALTIME",
 ]
