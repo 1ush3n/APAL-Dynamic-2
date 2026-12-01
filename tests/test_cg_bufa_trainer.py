@@ -1,0 +1,192 @@
+"""From-Scratch CG-BUFA 训练器与 E2E-PPO-Tuned / E2E-PCGrad-PPO 回归单元测试。"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import torch
+
+from apal.ns_cp.cg_bufa_trainer import (
+    CGBUFAConfig,
+    CGBUFATrainer,
+    pcgrad_project,
+    split_actor_param_groups,
+)
+from scripts.work3.run_cg_bufa_train_and_eval import main as cg_bufa_main
+
+
+def test_param_groups_completeness_and_stage1_strict_freeze(tmp_path: Path) -> None:
+    """验证 4 组参数无漏无重覆盖全部参数；Stage 1 更新后 upper 权重逐位不变、缓冲图常驻 CPU。"""
+    cfg = CGBUFAConfig(
+        mode="cg_bufa",
+        seed=43,
+        total_env_steps=64,
+        stage1_ratio=0.5,
+        rollout_steps=16,
+        ppo_epochs=1,
+        minibatch_size=8,
+    )
+    trainer = CGBUFATrainer(cfg, out_dir=tmp_path / "stage1_freeze")
+    groups = split_actor_param_groups(trainer.actor)
+    all_ids = {id(p) for p in trainer.actor.parameters()}
+    grouped_ids = [id(p) for grp in groups.values() for p in grp]
+    assert len(grouped_ids) == len(set(grouped_ids)) == len(all_ids)
+    assert set(grouped_ids) == all_ids
+
+    upper_before = [p.detach().clone() for p in trainer.param_groups["upper"]]
+    lower_before = [p.detach().clone() for p in trainer.param_groups["lower"]]
+    enc_before = [p.detach().clone() for p in trainer.param_groups["encoder"]]
+
+    items = trainer.collect_rollout(16)
+    trainer.env_steps += len(items)
+    metrics = trainer.update_from_rollout(items)
+    assert metrics["stage"] == 1
+
+    # Stage 1：upper_params 必须逐位不变且无梯度
+    for p, p0 in zip(trainer.param_groups["upper"], upper_before, strict=True):
+        assert p.requires_grad is False
+        assert p.grad is None
+        assert torch.equal(p.detach(), p0), "Stage 1 冻结的 upper_params 发生了意外变动！"
+
+    # lower 与 encoder 必须正常更新
+    assert any(not torch.equal(p.detach(), p0) for p, p0 in zip(trainer.param_groups["lower"], lower_before, strict=True))
+    assert any(not torch.equal(p.detach(), p0) for p, p0 in zip(trainer.param_groups["encoder"], enc_before, strict=True))
+
+    # 防 PyG 原地 .to() 泄漏：缓冲图更新后必须仍驻留 CPU
+    for it in items:
+        gs = it.record_cpu.get("graph_snapshot")
+        if gs is not None:
+            assert gs["task"].x.device.type == "cpu"
+
+
+def test_stage2_unfreeze_regen_reg_and_grad_cosine_diag(tmp_path: Path) -> None:
+    """验证 Stage 2 解冻后 upper 更新、Regenerative Regularization 数学精确性与梯度余弦有限性。"""
+    cfg = CGBUFAConfig(
+        mode="cg_bufa",
+        seed=43,
+        total_env_steps=32,
+        stage1_ratio=0.5,
+        reg_lambda=1e-2,
+        rollout_steps=16,
+        ppo_epochs=1,
+        minibatch_size=8,
+    )
+    trainer = CGBUFATrainer(cfg, out_dir=tmp_path / "stage2_unfreeze")
+
+    # Stage 1 -> 强制到达 Stage 2 边界并切换
+    trainer.env_steps = trainer.stage1_end_steps
+    trainer._maybe_transition_to_stage2()
+    assert trainer._current_stage == 2
+    assert all(p.requires_grad for p in trainer.param_groups["upper"])
+
+    # 验证 Regenerative Regularization 初始为 0，扰动参数后精确等于 reg_lambda * sum(||p - p_init||^2)
+    assert float(trainer.compute_regenerative_loss().item()) == 0.0
+    with torch.no_grad():
+        first_up = trainer.param_groups["upper"][0]
+        first_up.add_(0.5)
+    expected_reg = 1e-2 * (0.5**2) * first_up.numel()
+    actual_reg = float(trainer.compute_regenerative_loss().item())
+    assert math.isclose(actual_reg, expected_reg, rel_tol=1e-4, abs_tol=1e-5)
+
+    # reg_lambda=0.0 消融关闭时严格为 0
+    trainer.config.reg_lambda = 0.0
+    assert float(trainer.compute_regenerative_loss().item()) == 0.0
+    trainer.config.reg_lambda = 1e-2
+
+    upper_before = [p.detach().clone() for p in trainer.param_groups["upper"]]
+    items = trainer.collect_rollout(16)
+    trainer.env_steps += len(items)
+    metrics = trainer.update_from_rollout(items)
+    assert metrics["stage"] == 2
+    assert any(not torch.equal(p.detach(), p0) for p, p0 in zip(trainer.param_groups["upper"], upper_before, strict=True))
+    assert math.isfinite(metrics["grad_cosine_upper_lower"])
+    assert -1.0001 <= metrics["grad_cosine_upper_lower"] <= 1.0001
+    assert 0.0 <= metrics["dormant_ratio"] <= 1.0
+
+
+def test_pcgrad_conflict_projection_math_and_update(tmp_path: Path) -> None:
+    """验证 PCGrad 冲突梯度投影严格消除负内积冲突分量，且 e2e_pcgrad_ppo 更新跑通。"""
+    # 1. 负内积冲突梯度对
+    g_u = torch.tensor([1.0, -2.0, 0.5], dtype=torch.float32)
+    g_l = torch.tensor([-1.0, 1.0, -0.5], dtype=torch.float32)
+    assert float(torch.dot(g_u, g_l).item()) < 0.0
+    merged, gu_proj, cos_val = pcgrad_project(g_u, g_l)
+    assert cos_val < 0.0
+    # 投影后 gu_proj 与 g_l 正交（冲突分量被严格消除）
+    assert abs(float(torch.dot(gu_proj, g_l).item())) < 1e-5
+    # 合并梯度与两个原始方向均为非负内积（不再冲突）
+    assert float(torch.dot(merged, g_u).item()) >= -1e-5
+    assert float(torch.dot(merged, g_l).item()) >= -1e-5
+
+    # 2. 正内积非冲突梯度对：原样相加
+    g_a = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+    g_b = torch.tensor([0.5, 1.0, 0.5], dtype=torch.float32)
+    merged_pos, gu_pos, cos_pos = pcgrad_project(g_a, g_b)
+    assert cos_pos > 0.0
+    assert torch.allclose(gu_pos, g_a, atol=1e-6)
+    assert torch.allclose(merged_pos, g_a + g_b, atol=1e-6)
+
+    # 3. 真实 e2e_pcgrad_ppo 小步更新跑通
+    cfg = CGBUFAConfig(
+        mode="e2e_pcgrad_ppo",
+        seed=43,
+        total_env_steps=16,
+        rollout_steps=16,
+        ppo_epochs=1,
+        minibatch_size=8,
+    )
+    trainer = CGBUFATrainer(cfg, out_dir=tmp_path / "pcgrad_unit")
+    res = trainer.train()
+    assert res["end_env_steps"] == 16 and res["updates"] >= 1
+
+
+def test_cg_bufa_and_e2e_smoke_end_to_end_and_resume(tmp_path: Path) -> None:
+    """对 cg_bufa 与 e2e_ppo_tuned 分别跑通 256 步 --smoke、断点续训加载与独立子进程冷复算 err_J==0.0。"""
+    for mode in ("cg_bufa", "e2e_ppo_tuned"):
+        out_dir = tmp_path / f"smoke_{mode}"
+        rc = cg_bufa_main(["--mode", mode, "--seed", "43", "--smoke", "--out-dir", str(out_dir)])
+        assert rc == 0
+        assert (out_dir / "summary.json").is_file()
+        assert (out_dir / "eval_results.csv").is_file()
+        assert (out_dir / "report.md").is_file()
+        assert (out_dir / "train_metrics.jsonl").is_file()
+
+        summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+        assert summary["train"]["end_env_steps"] == 256
+        assert summary["train"]["peak_vram_allocated_mb"] >= 0.0
+        assert summary["train"]["peak_vram_reserved_mb"] >= summary["train"]["peak_vram_allocated_mb"]
+        assert summary["cold_replay"]["checked"] == 1
+        assert summary["cold_replay"]["passed"] == 1
+        assert summary["cold_replay"]["max_abs_err_J"] == 0.0
+        assert summary["cold_replay"]["max_err_postpones"] == 0
+        assert summary["integrity_end"]["unchanged"] is True
+
+        # 核验机理诊断 jsonl 字段齐全
+        lines = (out_dir / "train_metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) >= 2
+        row0 = json.loads(lines[0])
+        for field in (
+            "env_steps",
+            "stage",
+            "mean_ep_reward",
+            "policy_loss",
+            "value_loss",
+            "grounding_loss",
+            "entropy",
+            "lower_frontier_align_acc",
+            "postpone_rate",
+            "grad_cosine_upper_lower",
+            "dormant_ratio",
+        ):
+            assert field in row0
+
+        # 验证 cg_bufa 检查点断点加载恢复完整状态
+        if mode == "cg_bufa":
+            ckpt_path = Path(summary["train"]["checkpoint"])
+            assert ckpt_path.is_file()
+            cfg2 = CGBUFAConfig(mode="cg_bufa", seed=43, total_env_steps=256)
+            t2 = CGBUFATrainer(cfg2, out_dir=tmp_path / "resume_check")
+            t2.load_checkpoint(ckpt_path, restore_rng=True)
+            assert t2.env_steps == 256
+            assert t2._current_stage == 2

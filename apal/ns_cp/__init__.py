@@ -2,6 +2,12 @@
 from __future__ import annotations
 
 from apal.ns_cp.apal_plugin import APALConstraintPlugin
+from apal.ns_cp.cg_bufa_trainer import (
+    CGBUFAConfig,
+    CGBUFATrainer,
+    pcgrad_project,
+    split_actor_param_groups,
+)
 from apal.ns_cp.meta import (
     ConflictSubgraph,
     ConstraintDomainPlugin,
@@ -24,6 +30,8 @@ from apal.ns_cp.trigger import (
 __all__ = [
     "APALConstraintPlugin",
     "BudgetSLAConfig",
+    "CGBUFAConfig",
+    "CGBUFATrainer",
     "ConflictSubgraph",
     "ConstraintDomainPlugin",
     "DualChannelBudgetGate",
@@ -35,4 +43,6 @@ __all__ = [
     "PhysicalTension",
     "SLA_QUALITY",
     "SLA_REALTIME",
+    "pcgrad_project",
+    "split_actor_param_groups",
 ]
