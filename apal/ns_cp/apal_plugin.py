@@ -233,10 +233,19 @@ class APALConstraintPlugin(ConstraintDomainPlugin):
         last_transfer = float(env.state.last_transfer_time)
         tol = float(env.tolerance)
 
-        # 全部未开工、未承诺工序集合（绝不含 RUNNING / COMPLETED / RESERVED）
-        unstarted_keys = sorted(
+        # 优先聚焦当前在场飞机的未开工工序（飞机位于该工序所在站位，真实抢占当前周期资源与节拍）
+        all_unstarted = sorted(
             k for k, t in tasks.items() if t.status not in _FROZEN_OR_DONE_STATUSES
         )
+        present_unstarted = [
+            k
+            for k in all_unstarted
+            if int(env.state.aircraft[tasks[k].aircraft_id].current_station) == int(tasks[k].current_station)
+        ]
+        if seed_task_key in present_unstarted and len(present_unstarted) >= min(len(all_unstarted), int(k_min)):
+            unstarted_keys = present_unstarted
+        else:
+            unstarted_keys = all_unstarted
         unstarted_set = set(unstarted_keys)
 
         # 构建双向工艺邻接表

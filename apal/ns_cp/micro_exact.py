@@ -9,9 +9,10 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -32,6 +33,7 @@ from apal.ns_cp.trigger import BudgetSLAConfig, DualChannelBudgetGate, SLA_REALT
 
 TIME_SCALE: int = 100
 VALID_SUBGRAPH_MODES: tuple[str, ...] = ("conflict_bfs", "fixed_window")
+VALID_OBJECTIVE_MODES: tuple[str, ...] = ("default", "tail_dominant")
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +48,9 @@ class MicroExactSolveResult:
     solve_wall_sec: float
     hint_obj: int | None = None
     solved_obj: int | None = None
+    plan_actions: tuple[dict[str, Any], ...] = ()
+    hint_makespan_tail: int | None = None
+    solved_makespan_tail: int | None = None
 
 
 def _extract_fixed_window_subgraph(
@@ -68,9 +73,19 @@ def _extract_fixed_window_subgraph(
     last_transfer = float(env.state.last_transfer_time)
     tol = float(env.tolerance)
 
-    unstarted_keys = [
+    all_unstarted = [
         k for k, t in tasks.items() if t.status not in _FROZEN_OR_DONE_STATUSES
     ]
+    present_unstarted = [
+        k
+        for k in all_unstarted
+        if int(env.state.aircraft[tasks[k].aircraft_id].current_station) == int(tasks[k].current_station)
+    ]
+    unstarted_keys = (
+        present_unstarted
+        if (seed_task_key in present_unstarted and len(present_unstarted) >= min(len(all_unstarted), int(k_max)))
+        else all_unstarted
+    )
     seed_st = int(seed_task.current_station)
     others = [k for k in unstarted_keys if k != seed_task_key]
     others.sort(
@@ -212,17 +227,29 @@ class MicroExactCPSATSolver:
         top_k_teams: int = 8,
         subgraph_mode: str = "conflict_bfs",
         use_add_hint: bool = True,
+        commit_steps: int = 1,
+        min_rel_improve: float = 0.0,
+        objective_mode: Literal["default", "tail_dominant"] = "default",
         time_scale: int = TIME_SCALE,
         num_search_workers: int = 4,
     ) -> None:
         if subgraph_mode not in VALID_SUBGRAPH_MODES:
             raise ValueError(f"不支持的 subgraph_mode={subgraph_mode!r}，可选 {VALID_SUBGRAPH_MODES}")
+        if objective_mode not in VALID_OBJECTIVE_MODES:
+            raise ValueError(f"不支持的 objective_mode={objective_mode!r}，可选 {VALID_OBJECTIVE_MODES}")
+        if int(commit_steps) < 1:
+            raise ValueError(f"commit_steps 必须 >= 1，收到 {commit_steps}")
+        if not (0.0 <= float(min_rel_improve) < 1.0):
+            raise ValueError(f"min_rel_improve 必须在 [0.0, 1.0) 内，收到 {min_rel_improve}")
         self.nscp = nscp if nscp is not None else NSCPInterface(APALConstraintPlugin())
         self.k_min = int(k_min)
         self.k_max = int(k_max)
         self.top_k_teams = max(1, int(top_k_teams))
         self.subgraph_mode = str(subgraph_mode)
         self.use_add_hint = bool(use_add_hint)
+        self.commit_steps = int(commit_steps)
+        self.min_rel_improve = float(min_rel_improve)
+        self.objective_mode = str(objective_mode)
         self.time_scale = int(time_scale)
         self.num_search_workers = max(1, int(num_search_workers))
 
@@ -526,9 +553,13 @@ class MicroExactCPSATSolver:
         hint_makespan_tail = max(hint_end[tk] + tail_after_i[tk] for tk in active_keys)
         sum_end_expr = sum(end_vars[tk] for tk in active_keys)
         shift_sum_expr = sum(shift_vars) if shift_vars else 0
-        # 统一整数目标函数（精确匹配 hint_obj 计算）
-        w_tail = 10 * len(active_keys)
-        w_shift = 2 * len(active_keys)
+        # 统一整数目标函数（支持 default 与 tail_dominant 两种权重校准，精确匹配 hint_obj 计算）
+        if self.objective_mode == "tail_dominant":
+            w_tail = 100 * len(active_keys)
+            w_shift = 20 * len(active_keys)
+        else:
+            w_tail = 10 * len(active_keys)
+            w_shift = 2 * len(active_keys)
         model.Minimize(w_tail * makespan_tail + w_shift * shift_sum_expr + sum_end_expr)
 
         hint_obj = int(
@@ -558,7 +589,7 @@ class MicroExactCPSATSolver:
         status_name = str(solver.StatusName(status_code))
         solve_sec = float(perf_counter() - t0)
 
-        # 严格单调接收规则：仅当 OPTIMAL/FEASIBLE、目标严格优于 hint_obj 且首步动作 100% 合法才采纳
+        # 严格单调接收规则：OPTIMAL/FEASIBLE + 满足 min_rel_improve 门槛 + tail_dominant 不拉长尾长 + 动作合法
         if status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             return MicroExactSolveResult(
                 action=base_action,
@@ -569,10 +600,18 @@ class MicroExactCPSATSolver:
                 solve_wall_sec=solve_sec,
                 hint_obj=hint_obj,
                 solved_obj=None,
+                hint_makespan_tail=hint_makespan_tail,
+                solved_makespan_tail=None,
             )
 
         solved_obj = int(round(solver.ObjectiveValue()))
-        if solved_obj >= hint_obj:
+        solved_tail = int(solver.Value(makespan_tail))
+        rel_threshold = float(hint_obj) * (1.0 - self.min_rel_improve)
+        meets_obj = (solved_obj < hint_obj) and (float(solved_obj) < rel_threshold)
+        meets_tail = (
+            (solved_tail <= hint_makespan_tail) if self.objective_mode == "tail_dominant" else True
+        )
+        if not (meets_obj and meets_tail):
             return MicroExactSolveResult(
                 action=base_action,
                 status=status_name,
@@ -582,12 +621,13 @@ class MicroExactCPSATSolver:
                 solve_wall_sec=solve_sec,
                 hint_obj=hint_obj,
                 solved_obj=solved_obj,
+                hint_makespan_tail=hint_makespan_tail,
+                solved_makespan_tail=solved_tail,
             )
 
-        # 从当前可立即留站执行的子图工序中抽取最早开工的首步动作
-        ready_in_sub = [tk for tk in active_keys if tk in stay_keys]
-        best_first: tuple[int, int, str, tuple[int, ...]] | None = None
-        for tk in ready_in_sub:
+        # 提取子图全部已解工序按 (start_val, end_val, task_key) 升序排列的计划序列
+        ordered_plan: list[tuple[int, int, str, tuple[int, ...]]] = []
+        for tk in active_keys:
             s_val = int(solver.Value(start_vars[tk]))
             e_val = int(solver.Value(end_vars[tk]))
             chosen_team: tuple[int, ...] = ()
@@ -595,13 +635,13 @@ class MicroExactCPSATSolver:
                 if solver.Value(x_vars[(tk, m_idx)]) == 1:
                     chosen_team = tm
                     break
-            if not chosen_team:
-                continue
-            cand_tuple = (s_val, e_val, tk, chosen_team)
-            if best_first is None or cand_tuple < best_first:
-                best_first = cand_tuple
+            if chosen_team:
+                ordered_plan.append((s_val, e_val, tk, chosen_team))
+        ordered_plan.sort(key=lambda item: (item[0], item[1], item[2]))
 
-        if best_first is None:
+        # 从当前可立即留站执行的子图工序中抽取最早开工的首步动作
+        first_item = next((item for item in ordered_plan if item[2] in stay_keys), None)
+        if first_item is None:
             return MicroExactSolveResult(
                 action=base_action,
                 status=status_name,
@@ -611,9 +651,11 @@ class MicroExactCPSATSolver:
                 solve_wall_sec=solve_sec,
                 hint_obj=hint_obj,
                 solved_obj=solved_obj,
+                hint_makespan_tail=hint_makespan_tail,
+                solved_makespan_tail=solved_tail,
             )
 
-        _, _, chosen_tk, chosen_tm = best_first
+        _, _, chosen_tk, chosen_tm = first_item
         proposed = {
             "task_key": chosen_tk,
             "branch": ActionBranch.STATION_EXECUTE,
@@ -630,7 +672,26 @@ class MicroExactCPSATSolver:
                 solve_wall_sec=solve_sec,
                 hint_obj=hint_obj,
                 solved_obj=solved_obj,
+                hint_makespan_tail=hint_makespan_tail,
+                solved_makespan_tail=solved_tail,
             )
+
+        # 按 (start_val, end_val, task_key) 升序从当前可预约就绪工序中提取前 commit_steps 个动作块
+        plan_actions: list[dict[str, Any]] = [proposed]
+        if self.commit_steps > 1:
+            for item in ordered_plan:
+                if len(plan_actions) >= self.commit_steps:
+                    break
+                if item[2] == chosen_tk or item[2] not in stay_keys:
+                    continue
+                plan_actions.append(
+                    {
+                        "task_key": item[2],
+                        "branch": ActionBranch.STATION_EXECUTE,
+                        "team": tuple(item[3]),
+                        "align": 0,
+                    }
+                )
 
         return MicroExactSolveResult(
             action=proposed,
@@ -641,6 +702,9 @@ class MicroExactCPSATSolver:
             solve_wall_sec=solve_sec,
             hint_obj=hint_obj,
             solved_obj=solved_obj,
+            plan_actions=tuple(plan_actions),
+            hint_makespan_tail=hint_makespan_tail,
+            solved_makespan_tail=solved_tail,
         )
 
 
@@ -673,6 +737,19 @@ def _extract_actor_task_logits(actor: Any, snapshot: Any) -> np.ndarray | None:
         return task_logits.detach().cpu().numpy()
 
 
+def _disturbance_signature(state: MultiAircraftState) -> tuple[int, tuple[tuple[str, float], ...]]:
+    """构造当前已揭示扰动的只读签名（绝不读取未揭示未来事件，用于检测块队列期间是否发生新突发扰动）。"""
+    last_tr = float(state.last_transfer_time)
+    delayed = tuple(
+        sorted(
+            (str(t.task_key), round(float(t.material_ready_time), 5))
+            for t in state.tasks.values()
+            if float(t.material_ready_time) > last_tr + float(t.in_station_offset) + 1e-5
+        )
+    )
+    return (int(getattr(state, "cumulative_material_delays_hit", 0)), delayed)
+
+
 class MicroExactWrapperPolicy:
     """通用微尺度 CP-SAT 推理包装策略：可无缝包装任意基础策略（如 Arm-T1 或 NSCP-MWKR）。"""
 
@@ -690,6 +767,11 @@ class MicroExactWrapperPolicy:
         use_add_hint: bool = True,
         k_min: int = 8,
         k_max: int = 20,
+        k_max_triggers: int | None = None,
+        solver_time_limit_sec: float | None = None,
+        commit_steps: int = 1,
+        min_rel_improve: float = 0.0,
+        objective_mode: Literal["default", "tail_dominant"] = "default",
         category: PolicyCategory | None = None,
     ) -> None:
         self.name = str(name)
@@ -703,7 +785,12 @@ class MicroExactWrapperPolicy:
         self.gate = (
             gate
             if gate is not None
-            else DualChannelBudgetGate(sla=sla, mode=trigger_mode)
+            else DualChannelBudgetGate(
+                sla=sla,
+                mode=trigger_mode,
+                k_max=k_max_triggers,
+                solver_time_limit_sec=solver_time_limit_sec,
+            )
         )
         self.solver = (
             solver
@@ -714,9 +801,15 @@ class MicroExactWrapperPolicy:
                 k_max=k_max,
                 subgraph_mode=subgraph_mode,
                 use_add_hint=use_add_hint,
+                commit_steps=commit_steps,
+                min_rel_improve=min_rel_improve,
+                objective_mode=objective_mode,
             )
         )
+        self.commit_steps = int(self.solver.commit_steps)
         self._seed: int = 43
+        self._plan_queue: deque[dict[str, Any]] = deque()
+        self._queue_disturbance_sig: tuple[int, tuple[tuple[str, float], ...]] | None = None
         self._reset_diag()
 
     def _reset_diag(self) -> None:
@@ -729,9 +822,13 @@ class MicroExactWrapperPolicy:
         }
         self._strict_improve_count: int = 0
         self._hint_fallback_count: int = 0
+        self._queued_steps_executed: int = 0
+        self._queue_invalidated_count: int = 0
         self._subgraph_sizes: list[int] = []
         self._solve_secs: list[float] = []
         self._step_walls: list[float] = []
+        self._plan_queue.clear()
+        self._queue_disturbance_sig = None
 
     def reset_episode(
         self,
@@ -753,6 +850,8 @@ class MicroExactWrapperPolicy:
             "status_counts": dict(self._status_counts),
             "strict_improve_count": int(self._strict_improve_count),
             "hint_fallback_count": int(self._hint_fallback_count),
+            "queued_steps_executed": int(self._queued_steps_executed),
+            "queue_invalidated_count": int(self._queue_invalidated_count),
             "mean_subgraph_size": (
                 float(np.mean(self._subgraph_sizes)) if self._subgraph_sizes else 0.0
             ),
@@ -789,11 +888,38 @@ class MicroExactWrapperPolicy:
         proxy: VisibleOnlyEnvProxy,
     ) -> tuple[dict[str, Any], PolicyDecisionMeta]:
         t0 = perf_counter()
+        cands_with_masks = proxy.get_candidates_with_masks()
+        stay_mask_map = {t.task_key: bool(m[0]) for t, m in cands_with_masks}
+        stay_keys = {tk for tk, ok in stay_mask_map.items() if ok}
+
+        # 多步块提交队列优先检查：若无新突发扰动且队头动作合法，以 0 求解耗时直接弹出执行
+        if self._plan_queue:
+            cur_sig = _disturbance_signature(proxy.state_readonly)
+            head_action = self._plan_queue[0]
+            if (
+                self._queue_disturbance_sig == cur_sig
+                and _is_action_legal_in_proxy(proxy, head_action, stay_keys)
+            ):
+                act = self._plan_queue.popleft()
+                if not self._plan_queue:
+                    self._queue_disturbance_sig = None
+                self._queued_steps_executed += 1
+                dt = float(perf_counter() - t0)
+                self._step_walls.append(dt)
+                return act, PolicyDecisionMeta(
+                    decision_wall_sec=dt,
+                    fallback_triggered=False,
+                    solver_status="QUEUED_PLAN",
+                    improved_over_hint=True,
+                )
+            # 新突发扰动或队头不再合法：立刻清空队列，安全回落基础策略/门控
+            self._plan_queue.clear()
+            self._queue_disturbance_sig = None
+            self._queue_invalidated_count += 1
+
         base_action, task_logits = self._run_base_policy_with_logits(proxy)
 
         # 仅在基础策略选中具体工序（STATION_EXECUTE 或 POSTPONE）且存在合法留站候选时评估触发
-        cands_with_masks = proxy.get_candidates_with_masks()
-        stay_mask_map = {t.task_key: bool(m[0]) for t, m in cands_with_masks}
         base_tk = base_action.get("task_key")
 
         if not cands_with_masks or base_tk is None or base_tk not in stay_mask_map:
@@ -855,6 +981,10 @@ class MicroExactWrapperPolicy:
         self._solve_secs.append(float(res.solve_wall_sec))
         if res.strict_improved:
             self._strict_improve_count += 1
+            if self.commit_steps > 1 and len(res.plan_actions) > 1:
+                self._plan_queue.clear()
+                self._plan_queue.extend(res.plan_actions[1:])
+                self._queue_disturbance_sig = _disturbance_signature(proxy.state_readonly)
         if res.used_fallback:
             self._hint_fallback_count += 1
 

@@ -171,3 +171,147 @@ def test_p0_micro_exact_eval_smoke_and_cold_replay(tmp_path: Path) -> None:
         "step_wall_max",
     ):
         assert key in diag
+
+
+
+def test_commit_steps_block_queue_execution_and_invalidation() -> None:
+    """验证 commit_steps=5 时 queued_steps_executed > 0，且遇非法队头或新突发扰动时安全清空回退。"""
+    from apal.ns_cp import MicroExactWrapperPolicy
+
+    nscp = NSCPInterface(APALConstraintPlugin())
+    spec = load_suite_specs("main_industrial")["680/nominal"]
+    env = build_work3_env(spec, weights=WORK3_OFFICIAL_WEIGHTS)
+    proxy = VisibleOnlyEnvProxy(env)
+
+    # 使用低对偶初值 mu_init=0.0 保证在测试局前部立即触发 CP-SAT 并填充 5 步块队列
+    gate = DualChannelBudgetGate(
+        sla=SLA_REALTIME,
+        mode="phys_only",
+        k_max=6,
+        solver_time_limit_sec=1.0,
+        mu_init=0.0,
+        cooldown_steps=0,
+    )
+    pol = MicroExactWrapperPolicy(
+        name="Test-Block5",
+        base_policy=NSCPMWKRRule(nscp),
+        gate=gate,
+        nscp=nscp,
+        use_add_hint=False,
+        k_min=8,
+        k_max=18,
+        commit_steps=5,
+        min_rel_improve=0.0,
+        objective_mode="tail_dominant",
+    )
+    pol.reset_episode(proxy, seed=43)
+
+    # 步进直至至少触发 1 次严格改进并执行队列中的多步块动作
+    for _ in range(40):
+        if env._check_terminated():
+            break
+        act, _ = pol.select_action(proxy)
+        env.step(act)
+        if pol.get_episode_diagnostics()["queued_steps_executed"] > 0:
+            break
+
+    diag = pol.get_episode_diagnostics()
+    assert diag["queued_steps_executed"] > 0, f"期望 queued_steps_executed > 0，实际 diag={diag}"
+
+    # 场景 A：队列塞入非法队头动作 -> 自动清空、计数递增并安全回退到合法动作
+    prev_inv = pol.get_episode_diagnostics()["queue_invalidated_count"]
+    pol._plan_queue.appendleft(
+        {"task_key": "__NON_EXISTENT_TASK__", "branch": ActionBranch.STATION_EXECUTE, "team": (0,), "align": 0}
+    )
+    pol._queue_disturbance_sig = (int(env.state.cumulative_material_delays_hit), ())
+    act_after_illegal, _ = pol.select_action(proxy)
+    assert pol.get_episode_diagnostics()["queue_invalidated_count"] == prev_inv + 1
+    assert len(pol._plan_queue) == 0 or pol._plan_queue[0]["task_key"] != "__NON_EXISTENT_TASK__"
+    env.step(act_after_illegal)
+
+    # 场景 B：模拟新突发扰动（cumulative_material_delays_hit 递增）-> 即使队头合法也必须清空队列重评
+    cands = proxy.get_candidates_with_masks()
+    stay_cand = next((t for t, m in cands if m[0]), None)
+    if stay_cand is not None:
+        proj = nscp.project_frontier(proxy, stay_cand.task_key, lazy=True)
+        pol._plan_queue.clear()
+        pol._plan_queue.append(
+            {
+                "task_key": stay_cand.task_key,
+                "branch": ActionBranch.STATION_EXECUTE,
+                "team": proj.best_team,
+                "align": 0,
+            }
+        )
+        pol._queue_disturbance_sig = (int(env.state.cumulative_material_delays_hit), ())
+        env.state.cumulative_material_delays_hit += 1
+        prev_inv2 = pol.get_episode_diagnostics()["queue_invalidated_count"]
+        act_after_dist, _ = pol.select_action(proxy)
+        assert pol.get_episode_diagnostics()["queue_invalidated_count"] == prev_inv2 + 1
+        env.step(act_after_dist)
+
+
+def test_min_rel_improve_extreme_threshold_always_fallbacks() -> None:
+    """验证 min_rel_improve=0.99（极高门槛）时 100% 安全回退且 strict_improve_count == 0。"""
+    from apal.ns_cp import MicroExactWrapperPolicy
+
+    nscp = NSCPInterface(APALConstraintPlugin())
+    spec = load_suite_specs("main_industrial")["680/nominal"]
+    env = build_work3_env(spec, weights=WORK3_OFFICIAL_WEIGHTS)
+    proxy = VisibleOnlyEnvProxy(env)
+
+    gate = DualChannelBudgetGate(
+        sla=SLA_REALTIME,
+        mode="phys_only",
+        k_max=3,
+        solver_time_limit_sec=0.5,
+        mu_init=0.0,
+        cooldown_steps=0,
+    )
+    pol = MicroExactWrapperPolicy(
+        name="Test-Strict99",
+        base_policy=NSCPMWKRRule(nscp),
+        gate=gate,
+        nscp=nscp,
+        use_add_hint=False,
+        k_min=8,
+        k_max=16,
+        commit_steps=3,
+        min_rel_improve=0.99,
+        objective_mode="tail_dominant",
+    )
+    pol.reset_episode(proxy, seed=43)
+
+    for _ in range(15):
+        if env._check_terminated():
+            break
+        act, _ = pol.select_action(proxy)
+        env.step(act)
+
+    diag = pol.get_episode_diagnostics()
+    assert diag["triggers_used"] >= 1
+    assert diag["strict_improve_count"] == 0
+    assert diag["hint_fallback_count"] == diag["triggers_used"]
+    assert diag["queued_steps_executed"] == 0
+
+
+def test_p0_micro_exact_routes_smoke_and_cold_replay(tmp_path: Path) -> None:
+    """验证 scripts/work3/run_p0_micro_exact_routes.py --smoke 端到端跑通且冷复算 err_J == 0.0。"""
+    from scripts.work3.run_p0_micro_exact_routes import main as routes_main
+
+    out_dir = tmp_path / "routes_smoke"
+    rc = routes_main(["--smoke", "--output-dir", str(out_dir)])
+    assert rc == 0
+    assert (out_dir / "summary.json").is_file()
+    assert (out_dir / "report.md").is_file()
+    assert (out_dir / "diagnostics.json").is_file()
+    assert (out_dir / "results.csv").is_file()
+
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["integrity_end"]["unchanged"] is True
+    assert summary["cold_replay"]["checked"] == 1
+    assert summary["cold_replay"]["passed"] == 1
+    assert summary["cold_replay"]["max_abs_err_J"] == 0.0
+    assert summary["cold_replay"]["max_err_postpones"] == 0
+    diag = summary["diagnostics"][0]
+    assert "queued_steps_executed" in diag and "queue_invalidated_count" in diag
