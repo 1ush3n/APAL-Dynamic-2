@@ -27,13 +27,13 @@ from scripts.work3.run_cg_bufa_train_and_eval import (
 
 
 def test_param_groups_completeness_and_stage1_strict_freeze(tmp_path: Path) -> None:
-    """验证 4 组参数无漏无重覆盖全部参数；Stage 1 纯净物理接地仅更新 lower，upper/encoder/critic 逐位不变且 value_loss==0。"""
+    """验证 4 组参数无漏无重覆盖全部参数；Stage 1 物理投影快尺度 0.08 更新后权重起飞且 upper/encoder/critic 逐位不变。"""
     cfg = CGBUFAConfig(
         mode="cg_bufa",
         seed=43,
         total_env_steps=64,
         stage1_ratio=0.5,
-        rollout_steps=16,
+        rollout_steps=32,
         ppo_epochs=1,
         minibatch_size=8,
     )
@@ -44,18 +44,29 @@ def test_param_groups_completeness_and_stage1_strict_freeze(tmp_path: Path) -> N
     assert len(grouped_ids) == len(set(grouped_ids)) == len(all_ids)
     assert set(grouped_ids) == all_ids
 
+    # 核验 Stage 1 优化器中 lower_query 组 lr == 0.08 且 weight_decay == 0.0
+    opt_by_name = {g["name"]: g for g in trainer.optimizer.param_groups}
+    assert "lower_query" in opt_by_name and "lower_mlp" in opt_by_name
+    assert math.isclose(float(opt_by_name["lower_query"]["lr"]), 0.08, rel_tol=1e-6)
+    assert float(opt_by_name["lower_query"]["weight_decay"]) == 0.0
+    assert math.isclose(float(opt_by_name["lower_mlp"]["lr"]), 5.0 * cfg.lr, rel_tol=1e-6)
+
     upper_before = [p.detach().clone() for p in trainer.param_groups["upper"]]
     lower_before = [p.detach().clone() for p in trainer.param_groups["lower"]]
     enc_before = [p.detach().clone() for p in trainer.param_groups["encoder"]]
     critic_before = [p.detach().clone() for p in trainer.param_groups["critic"]]
 
-    items = trainer.collect_rollout(16)
+    items = trainer.collect_rollout(32)
     trainer.env_steps += len(items)
     metrics = trainer.update_from_rollout(items)
     assert metrics["stage"] == 1
     assert metrics["policy_loss"] == 0.0
     assert metrics["value_loss"] == 0.0
     assert metrics["grad_cosine_upper_lower"] == 0.0
+    assert math.isfinite(metrics["query_worker_weight_norm"])
+    assert metrics["query_worker_weight_norm"] > 0.5, (
+        f"Stage 1 16 轮接地后 query_worker_weight_norm 未显著增大: {metrics['query_worker_weight_norm']}"
+    )
 
     # Stage 1 纯净物理接地：upper / encoder / critic 必须全部冻结、无梯度且逐位不变
     for grp_name, before in (
@@ -79,7 +90,7 @@ def test_param_groups_completeness_and_stage1_strict_freeze(tmp_path: Path) -> N
 
 
 def test_stage2_unfreeze_regen_reg_and_grad_cosine_diag(tmp_path: Path) -> None:
-    """验证 Stage 2 四组全解冻并正常更新、Regenerative Regularization 数学精确性与梯度余弦有限性。"""
+    """验证 Stage 2 四组全解冻、物理投影层豁免再生正则且 warmup 不覆写 lower_query lr、梯度余弦有限。"""
     cfg = CGBUFAConfig(
         mode="cg_bufa",
         seed=43,
@@ -99,8 +110,22 @@ def test_stage2_unfreeze_regen_reg_and_grad_cosine_diag(tmp_path: Path) -> None:
     for grp_name in ("upper", "encoder", "lower", "critic"):
         assert all(p.requires_grad for p in trainer.param_groups[grp_name])
 
-    # 验证 Regenerative Regularization 初始为 0，扰动参数后精确等于 reg_lambda * sum(||p - p_init||^2)
+    # 核验 Stage 2 中 lower_query 保持 lr==0.01 / weight_decay==0.0，且 warmup 不误覆写
+    trainer._update_stage2_warmup_lr()
+    opt_s2 = {g["name"]: g for g in trainer.optimizer.param_groups}
+    assert math.isclose(float(opt_s2["lower_query"]["lr"]), 0.01, rel_tol=1e-6)
+    assert float(opt_s2["lower_query"]["weight_decay"]) == 0.0
+
+    # 验证 compute_regenerative_loss() 豁免物理日历投影层（仅修改 query_worker_score.weight 仍严格返回 0.0）
     assert float(trainer.compute_regenerative_loss().item()) == 0.0
+    with torch.no_grad():
+        qw_backup = trainer.actor.query_worker_score.weight.detach().clone()
+        trainer.actor.query_worker_score.weight.add_(25.0)
+    assert float(trainer.compute_regenerative_loss().item()) == 0.0
+    with torch.no_grad():
+        trainer.actor.query_worker_score.weight.copy_(qw_backup)
+
+    # 验证神经网络隐层参数扰动后精确等于 reg_lambda * sum(||p - p_init||^2)
     with torch.no_grad():
         first_up = trainer.param_groups["upper"][0]
         first_up.add_(0.5)
@@ -204,6 +229,7 @@ def test_cg_bufa_and_e2e_smoke_end_to_end_and_resume(tmp_path: Path) -> None:
             "postpone_rate",
             "grad_cosine_upper_lower",
             "dormant_ratio",
+            "query_worker_weight_norm",
         ):
             assert field in row0
 
@@ -287,17 +313,20 @@ def test_multi_worker_full_sequence_frontier_grounding(tmp_path: Path) -> None:
         ppo_epochs=1,
         minibatch_size=8,
     )
-    # 核验 3A-v3 默认超参（回归原生增量奖励 gamma=0.995, potential_shaping_coef=0.0）
+    # 核验 3A-v4 默认超参
     assert cfg.gamma == 0.995
     assert cfg.potential_shaping_coef == 0.0
     assert cfg.grounding_coef_stage1 == 2.0
     assert cfg.grounding_coef_stage2 == 0.5
     assert cfg.task_grounding_coef_stage2 == 0.5
+    assert cfg.stage1_query_lr == 0.08
+    assert cfg.stage1_grounding_epochs == 16
 
     trainer = CGBUFATrainer(cfg, out_dir=tmp_path / "multi_worker_grounding")
-    # 核验 Stage 1 快尺度学习率配置（lower=5.0*lr）
+    # 核验 Stage 1 物理投影快尺度（lower_query=0.08, lower_mlp=5.0*lr）
     lr_by_name = {g["name"]: float(g["lr"]) for g in trainer.optimizer.param_groups}
-    assert math.isclose(lr_by_name["lower"], 5.0 * cfg.lr, rel_tol=1e-6)
+    assert math.isclose(lr_by_name["lower_query"], 0.08, rel_tol=1e-6)
+    assert math.isclose(lr_by_name["lower_mlp"], 5.0 * cfg.lr, rel_tol=1e-6)
 
     multi_items = []
     for _ in range(4):

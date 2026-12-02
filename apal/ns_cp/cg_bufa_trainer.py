@@ -43,6 +43,13 @@ _ENCODER_PREFIXES: frozenset[str] = frozenset({"graph_encoder", "encoder"})
 _UPPER_PREFIXES: frozenset[str] = frozenset(
     {"task_graph_proj", "hierarchical_task_fusion", "task_score_fc", "task_proj", "window_task"}
 )
+_LOWER_QUERY_PREFIXES: frozenset[str] = frozenset(
+    {
+        "query_worker_score",
+        "query_alignment_score",
+        "query_branch_score",
+    }
+)
 _LOWER_PREFIXES: frozenset[str] = frozenset(
     {
         "worker_score_fc",
@@ -77,6 +84,8 @@ class CGBUFAConfig:
     grounding_coef_stage1: float = 2.0
     grounding_coef_stage2: float = 0.5
     task_grounding_coef_stage2: float = 0.50
+    stage1_query_lr: float = 0.08
+    stage1_grounding_epochs: int = 16
     stage1_upper_temp: float = 1.50
     stage2_warmup_updates: int = 10
     rollout_steps: int = 256
@@ -100,6 +109,10 @@ class CGBUFAConfig:
             raise ValueError("reg_lambda 不得为负")
         if float(self.task_grounding_coef_stage2) < 0.0:
             raise ValueError("task_grounding_coef_stage2 不得为负")
+        if float(self.stage1_query_lr) <= 0.0:
+            raise ValueError("stage1_query_lr 必须为正数")
+        if int(self.stage1_grounding_epochs) < 1:
+            raise ValueError("stage1_grounding_epochs 必须为正整数")
 
 
 def split_actor_param_groups(actor: ActorCriticWork3) -> dict[str, list[nn.Parameter]]:
@@ -357,23 +370,48 @@ class CGBUFATrainer:
             return 0
         return int(round(self.config.total_env_steps * self.config.stage1_ratio))
 
+    def _split_lower_query_and_mlp(self) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+        """将 lower 参数无漏无重拆分为物理日历投影组 lower_query 与神经网络隐层组 lower_mlp。"""
+        lower_ids = {id(p) for p in self.param_groups["lower"]}
+        lower_query: list[nn.Parameter] = []
+        lower_mlp: list[nn.Parameter] = []
+        for name, param in self.actor.named_parameters():
+            if id(param) not in lower_ids:
+                continue
+            if name.split(".")[0] in _LOWER_QUERY_PREFIXES:
+                lower_query.append(param)
+            else:
+                lower_mlp.append(param)
+        assert len(lower_query) > 0 and len(lower_mlp) > 0
+        assert len(lower_query) + len(lower_mlp) == len(self.param_groups["lower"])
+        return lower_query, lower_mlp
+
     def _build_optimizer(self, *, stage: int) -> torch.optim.AdamW:
         lr = float(self.config.lr)
         if self.config.mode == "cg_bufa" and stage == 1:
-            # Stage 1 纯净 NS-CP 物理接地：仅 lower 以快尺度 5.0*lr 对齐，其余三组冻结
+            # Stage 1 纯净 NS-CP 物理接地：物理投影层按量纲匹配快尺度 stage1_query_lr，其余三组冻结
+            lower_query, lower_mlp = self._split_lower_query_and_mlp()
             pg = [
-                {"name": "upper", "params": self.param_groups["upper"], "lr": lr},
-                {"name": "encoder", "params": self.param_groups["encoder"], "lr": lr},
-                {"name": "lower", "params": self.param_groups["lower"], "lr": 5.0 * lr},
-                {"name": "critic", "params": self.param_groups["critic"], "lr": lr},
+                {"name": "upper", "params": self.param_groups["upper"], "lr": lr, "weight_decay": 0.0},
+                {"name": "encoder", "params": self.param_groups["encoder"], "lr": lr, "weight_decay": 0.0},
+                {
+                    "name": "lower_query",
+                    "params": lower_query,
+                    "lr": float(self.config.stage1_query_lr),
+                    "weight_decay": 0.0,
+                },
+                {"name": "lower_mlp", "params": lower_mlp, "lr": 5.0 * lr, "weight_decay": 0.0},
+                {"name": "critic", "params": self.param_groups["critic"], "lr": lr, "weight_decay": 0.0},
             ]
         elif self.config.mode == "cg_bufa" and stage == 2:
-            # Stage 2 双时间尺度联合微调：upper=lr, encoder=0.5*lr, lower=0.5*lr, critic=lr
+            # Stage 2 双时间尺度联合微调：lower_query 保持 0.01 且零衰减，防止物理投影被拉回
+            lower_query, lower_mlp = self._split_lower_query_and_mlp()
             pg = [
-                {"name": "upper", "params": self.param_groups["upper"], "lr": lr},
-                {"name": "encoder", "params": self.param_groups["encoder"], "lr": 0.5 * lr},
-                {"name": "lower", "params": self.param_groups["lower"], "lr": 0.5 * lr},
-                {"name": "critic", "params": self.param_groups["critic"], "lr": lr},
+                {"name": "upper", "params": self.param_groups["upper"], "lr": lr, "weight_decay": 0.0},
+                {"name": "encoder", "params": self.param_groups["encoder"], "lr": 0.5 * lr, "weight_decay": 0.0},
+                {"name": "lower_query", "params": lower_query, "lr": 0.01, "weight_decay": 0.0},
+                {"name": "lower_mlp", "params": lower_mlp, "lr": 0.5 * lr, "weight_decay": 0.0},
+                {"name": "critic", "params": self.param_groups["critic"], "lr": lr, "weight_decay": 0.0},
             ]
         else:
             pg = [
@@ -412,9 +450,12 @@ class CGBUFATrainer:
         warmup = max(1, int(self.config.stage2_warmup_updates))
         scale = min(1.0, float(self.stage2_updates + 1) / float(warmup))
         base_lr = float(self.config.lr)
-        mults = {"upper": 1.0, "encoder": 0.5, "lower": 0.5, "critic": 1.0}
+        mults = {"upper": 1.0, "encoder": 0.5, "lower_mlp": 0.5, "lower": 0.5, "critic": 1.0}
         for group in self.optimizer.param_groups:
             name = str(group.get("name", "upper"))
+            if name == "lower_query":
+                group["lr"] = 0.01
+                continue
             group["lr"] = base_lr * mults.get(name, 1.0) * (scale if name == "upper" else 1.0)
 
     def _current_ent_coef(self) -> float:
@@ -436,12 +477,12 @@ class CGBUFATrainer:
         return float(self.config.grounding_coef_stage2 * (1.0 - 0.5 * p2))
 
     def compute_regenerative_loss(self) -> torch.Tensor:
-        """Regenerative Regularization：reg_lambda * sum(||p - p_init||_2^2)，防阶段切换塑性丧失。"""
+        """Regenerative Regularization：reg_lambda * sum(||p - p_init||_2^2)，跳过物理日历投影层 lower_query。"""
         if float(self.config.reg_lambda) <= 0.0:
             return torch.zeros((), device=self.device, dtype=torch.float32)
         reg = torch.zeros((), device=self.device, dtype=torch.float32)
         for name, p in self.actor.named_parameters():
-            if not p.requires_grad:
+            if not p.requires_grad or name.split(".")[0] in _LOWER_QUERY_PREFIXES:
                 continue
             anchor = self.init_params[name]
             reg = reg + torch.sum((p - anchor) ** 2)
@@ -657,6 +698,7 @@ class CGBUFATrainer:
             if (self.config.mode == "cg_bufa" and self._current_stage == 2)
             else 0.0
         )
+        freeze_enc_in_stage1 = self.config.mode == "cg_bufa" and self._current_stage == 1
         lower_losses: list[torch.Tensor] = []
         task_losses: list[torch.Tensor] = []
         for it in batch:
@@ -665,16 +707,30 @@ class CGBUFATrainer:
                 continue
             gs = rec.get("graph_snapshot")
             gs_dev = gs.clone().to(self.device) if gs is not None else None
-            _, e_ctx, task_nodes, worker_nodes, hier_dict = self.actor._encode_state_components(
-                it.state_feat_cpu.to(self.device),
-                it.time_feat_cpu.to(self.device),
-                gs_dev,
-            )
             cand_feats = rec["cand_feats"].to(self.device)
             task_idx = int(rec["task_idx"])
-            cand_embed = self.actor._candidate_embeddings(
-                cand_feats, task_nodes, hier_dict, rec, rec.get("query_task_features")
-            )
+            if freeze_enc_in_stage1:
+                # Stage 1 下 encoder 与 upper 严格冻结，no_grad 编码大幅降低 16 轮内循环耗时与显存
+                with torch.no_grad():
+                    _, e_ctx, task_nodes, worker_nodes, hier_dict = (
+                        self.actor._encode_state_components(
+                            it.state_feat_cpu.to(self.device),
+                            it.time_feat_cpu.to(self.device),
+                            gs_dev,
+                        )
+                    )
+                    cand_embed = self.actor._candidate_embeddings(
+                        cand_feats, task_nodes, hier_dict, rec, rec.get("query_task_features")
+                    )
+            else:
+                _, e_ctx, task_nodes, worker_nodes, hier_dict = self.actor._encode_state_components(
+                    it.state_feat_cpu.to(self.device),
+                    it.time_feat_cpu.to(self.device),
+                    gs_dev,
+                )
+                cand_embed = self.actor._candidate_embeddings(
+                    cand_feats, task_nodes, hier_dict, rec, rec.get("query_task_features")
+                )
             chosen_task_embed = cand_embed[task_idx]
 
             # 1. branch_head 零后移物理对齐（can_reserve=True -> 0, False -> 1）
@@ -856,8 +912,13 @@ class CGBUFATrainer:
 
         rng = random.Random(int(self.config.seed) + self.updates * 31)
         indices = list(range(len(items)))
+        n_epochs = (
+            int(self.config.stage1_grounding_epochs)
+            if (self.config.mode == "cg_bufa" and self._current_stage == 1)
+            else int(self.config.ppo_epochs)
+        )
 
-        for _ep in range(int(self.config.ppo_epochs)):
+        for _ep in range(n_epochs):
             rng.shuffle(indices)
             for start in range(0, len(indices), int(self.config.minibatch_size)):
                 mb_idx = indices[start : start + int(self.config.minibatch_size)]
@@ -1010,6 +1071,7 @@ class CGBUFATrainer:
             if self._completed_ep_rewards
             else float(sum(it.reward_raw for it in items))
         )
+        qw_norm = float(self.actor.query_worker_score.weight.detach().float().norm().item())
         row = {
             "env_steps": int(self.env_steps),
             "updates": int(self.updates),
@@ -1024,6 +1086,7 @@ class CGBUFATrainer:
             "postpone_rate": float(np.mean(postpones)) if postpones else 0.0,
             "grad_cosine_upper_lower": float(np.mean(grad_cosines)) if grad_cosines else 0.0,
             "dormant_ratio": float(dormant_ratio),
+            "query_worker_weight_norm": qw_norm,
             "peak_vram_allocated_mb": vram_alloc,
             "peak_vram_reserved_mb": vram_res,
         }
@@ -1121,6 +1184,7 @@ class CGBUFATrainer:
                 f"[{self.config.mode}|S{self._current_stage}] steps={self.env_steps}/{target_steps} "
                 f"upd={self.updates} pol={last_metrics['policy_loss']:.4f} val={last_metrics['value_loss']:.4f} "
                 f"grd={last_metrics['grounding_loss']:.4f} align={last_metrics['lower_frontier_align_acc']:.3f} "
+                f"qwn={last_metrics['query_worker_weight_norm']:.3f} "
                 f"cos={last_metrics['grad_cosine_upper_lower']:+.3f} dorm={last_metrics['dormant_ratio']:.3f} "
                 f"vram={last_metrics['peak_vram_allocated_mb']:.1f}/{last_metrics['peak_vram_reserved_mb']:.1f}MB",
                 flush=True,
