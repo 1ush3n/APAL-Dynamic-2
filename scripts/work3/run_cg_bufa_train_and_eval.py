@@ -120,6 +120,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage1-ratio", type=float, default=0.25)
     parser.add_argument("--reg-lambda", type=float, default=1e-4)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--gamma", type=float, default=1.0)
+    parser.add_argument("--potential-shaping-coef", type=float, default=0.20)
     parser.add_argument("--rollout-steps", type=int, default=256)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
@@ -148,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
         stage1_ratio=float(args.stage1_ratio),
         reg_lambda=float(args.reg_lambda),
         lr=float(args.lr),
+        gamma=float(args.gamma),
+        potential_shaping_coef=float(args.potential_shaping_coef),
         rollout_steps=rollout_steps,
         ppo_epochs=2 if args.smoke else 4,
         minibatch_size=32,
@@ -219,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
             "stage1_ratio": float(args.stage1_ratio),
             "reg_lambda": float(args.reg_lambda),
             "lr": float(args.lr),
+            "gamma": float(args.gamma),
+            "potential_shaping_coef": float(args.potential_shaping_coef),
         },
         "train": train_res,
         "cold_replay": cold_res,

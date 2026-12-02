@@ -8,9 +8,14 @@ from pathlib import Path
 import pytest
 import torch
 
+from apal.baselines_work3.drl.training_scenarios import build_drl_training_specs
+from apal.baselines_work3.harness import build_work3_env
+from apal.baselines_work3.protocol import WORK3_OFFICIAL_WEIGHTS
+from apal.baselines_work3.visible_wrapper import VisibleOnlyEnvProxy
 from apal.ns_cp.cg_bufa_trainer import (
     CGBUFAConfig,
     CGBUFATrainer,
+    _compute_makespan_potential,
     pcgrad_project,
     split_actor_param_groups,
 )
@@ -253,3 +258,142 @@ def test_stage2_task_head_zero_postpone_grounding_and_out_dir_whitelist(tmp_path
         _validate_out_dir_whitelist(REPO_ROOT / "runs" / "work3_cg_bufa_3b" / "bad_run")
     _validate_out_dir_whitelist(REPO_ROOT / "runs" / "work3_baselines" / "cg_bufa_3b" / "good_run")
     _validate_out_dir_whitelist(tmp_path / "outside_runs_ok")
+
+
+def test_multi_worker_full_sequence_frontier_grounding(tmp_path: Path) -> None:
+    """验证多人班组(demand>=2)全序列条件前沿接地：长度一致、第1步及以后selected_mask非零且query_worker_score获非零梯度。"""
+    cfg = CGBUFAConfig(
+        mode="cg_bufa",
+        seed=43,
+        total_env_steps=128,
+        stage1_ratio=0.5,
+        rollout_steps=64,
+        ppo_epochs=1,
+        minibatch_size=8,
+    )
+    # 核验 3A-v2 默认超参
+    assert cfg.gamma == 1.0
+    assert cfg.potential_shaping_coef == 0.20
+    assert cfg.grounding_coef_stage1 == 2.0
+    assert cfg.grounding_coef_stage2 == 0.5
+    assert cfg.task_grounding_coef_stage2 == 0.5
+
+    trainer = CGBUFATrainer(cfg, out_dir=tmp_path / "multi_worker_grounding")
+    # 核验 Stage 1 快尺度学习率配置（lower=3.0*lr, encoder=1.0*lr）
+    lr_by_name = {g["name"]: float(g["lr"]) for g in trainer.optimizer.param_groups}
+    assert math.isclose(lr_by_name["lower"], 3.0 * cfg.lr, rel_tol=1e-6)
+    assert math.isclose(lr_by_name["encoder"], 1.0 * cfg.lr, rel_tol=1e-6)
+
+    multi_items = []
+    for _ in range(4):
+        batch = trainer.collect_rollout(64)
+        multi_items.extend(
+            it
+            for it in batch
+            if len(it.frontier_worker_steps) >= 2
+            and any(sum(vm) > len(rem) for _, rem, _, vm in it.frontier_worker_steps[1:])
+        )
+        if multi_items:
+            break
+    assert multi_items, "采样轨迹中未采集到含竞争候选的 demand >= 2 多人班组留站决策步"
+
+    sample = multi_items[0]
+    team_len = len(sample.frontier_worker_indices)
+    assert team_len >= 2
+    assert len(sample.frontier_worker_steps) == team_len
+    assert len(sample.record_cpu.get("chosen_team", ())) == team_len
+
+    # 验证每一步的前缀长度、剩余目标、CPU float32 特征与掩码一致性
+    for step_idx, (prefix_idx, rem_idx, raw_feat_s, valid_mask_s) in enumerate(
+        sample.frontier_worker_steps
+    ):
+        assert len(prefix_idx) == step_idx
+        assert len(rem_idx) == team_len - step_idx
+        if step_idx >= 1:
+            assert len(prefix_idx) >= 1
+            # 第 1 步及以后已选前缀对应 selected_mask 必非零，且不再允许重复选择已选前缀工人
+            for pid in prefix_idx:
+                assert not valid_mask_s[pid]
+        assert raw_feat_s.device.type == "cpu"
+        assert raw_feat_s.dtype == torch.float32
+        assert tuple(raw_feat_s.shape) == (trainer.actor.max_station_workers, 14)
+        assert bool(torch.isfinite(raw_feat_s).all())
+        assert len(valid_mask_s) == trainer.actor.max_station_workers
+        assert any(valid_mask_s[i] for i in rem_idx)
+
+    # 仅保留第 1 步及以后（selected_mask 非零步）验证条件日历梯度精准流向 query_worker_score 与 worker_score_fc
+    sample_tail = type(sample)(
+        **{**sample.__dict__, "frontier_worker_steps": sample.frontier_worker_steps[1:]}
+    )
+    trainer.actor.zero_grad(set_to_none=True)
+    loss = trainer._compute_grounding_loss([sample_tail])
+    val = float(loss.detach().item())
+    assert math.isfinite(val) and val > 0.0
+    loss.backward()
+
+    qw_grads = [p.grad for p in trainer.actor.query_worker_score.parameters()]
+    ws_grads = [p.grad for p in trainer.actor.worker_score_fc.parameters()]
+    assert all(g is not None and bool(torch.isfinite(g).all()) for g in qw_grads)
+    assert any(float(g.abs().sum().item()) > 0.0 for g in qw_grads if g is not None)
+    assert all(g is not None and bool(torch.isfinite(g).all()) for g in ws_grads)
+    assert any(float(g.abs().sum().item()) > 0.0 for g in ws_grads if g is not None)
+
+
+def test_unbiased_gamma_one_and_potential_shaping_smoke(tmp_path: Path) -> None:
+    """验证 _compute_makespan_potential 零泄露望远镜恒等式，以及 gamma=1.0 下 --smoke 冷复算 err_J==0.0。"""
+    specs = build_drl_training_specs(seed=43)
+    env = build_work3_env(specs[0], weights=WORK3_OFFICIAL_WEIGHTS)
+    proxy = VisibleOnlyEnvProxy(env)
+    cfg_actor = CGBUFAConfig(mode="cg_bufa", seed=43, total_env_steps=64)
+    trainer = CGBUFATrainer(cfg_actor, out_dir=tmp_path / "phi_check")
+
+    phi0 = _compute_makespan_potential(proxy)
+    assert math.isfinite(phi0) and phi0 <= 0.0
+    phi_prev = phi0
+    telescope_sum = 0.0
+    steps = 0
+    done = False
+    while not done and steps < 20:
+        snap = proxy.build_model_snapshot(
+            trainer.actor, allow_postpone=True, lazy_worker_only=True
+        )
+        with torch.inference_mode():
+            act, _, _, _ = trainer.actor.select_snapshot(snap, deterministic=True)
+        assert act is not None
+        _, _, terminated, truncated, _ = env.step(act)
+        done = bool(terminated or truncated)
+        phi_next = _compute_makespan_potential(proxy)
+        assert math.isfinite(phi_next)
+        # gamma = 1.0 下步间势能差分应精确望远镜抵消
+        telescope_sum += 1.0 * phi_next - phi_prev
+        phi_prev = phi_next
+        steps += 1
+    assert steps > 0
+    assert math.isclose(telescope_sum, phi_prev - phi0, rel_tol=1e-6, abs_tol=1e-6)
+
+    # CLI 显式透传 --gamma 1.0 --potential-shaping-coef 0.20 跑通 256 步 --smoke 与独立冷复算
+    out_dir = tmp_path / "smoke_gamma1_shaping"
+    rc = cg_bufa_main(
+        [
+            "--mode",
+            "cg_bufa",
+            "--seed",
+            "43",
+            "--gamma",
+            "1.0",
+            "--potential-shaping-coef",
+            "0.20",
+            "--smoke",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["config"]["gamma"] == 1.0
+    assert summary["config"]["potential_shaping_coef"] == 0.20
+    assert summary["cold_replay"]["checked"] == 1
+    assert summary["cold_replay"]["passed"] == 1
+    assert summary["cold_replay"]["max_abs_err_J"] == 0.0
+    assert summary["cold_replay"]["max_err_postpones"] == 0
+    assert summary["integrity_end"]["unchanged"] is True

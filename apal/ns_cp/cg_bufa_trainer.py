@@ -30,7 +30,7 @@ from apal.baselines_work3.protocol import (
     lock_all_seeds,
 )
 from apal.baselines_work3.visible_wrapper import VisibleOnlyEnvProxy
-from apal.envs.work3.core_types import ActionBranch
+from apal.envs.work3.core_types import ActionBranch, TaskStatus
 from apal.models.work3.actor_critic import ActorCriticWork3
 from apal.ns_cp.apal_plugin import APALConstraintPlugin
 from apal.ns_cp.meta import NSCPInterface
@@ -67,14 +67,15 @@ class CGBUFAConfig:
     stage1_ratio: float = 0.25
     lr: float = 3e-4
     reg_lambda: float = 1e-4
-    gamma: float = 0.995
+    gamma: float = 1.0
     gae_lambda: float = 0.95
+    potential_shaping_coef: float = 0.20
     clip_eps: float = 0.20
     vf_coef: float = 0.50
     ent_coef_start: float = 0.02
     ent_coef_end: float = 0.002
-    grounding_coef_stage1: float = 0.50
-    grounding_coef_stage2: float = 0.05
+    grounding_coef_stage1: float = 2.0
+    grounding_coef_stage2: float = 0.5
     task_grounding_coef_stage2: float = 0.50
     stage1_upper_temp: float = 1.50
     stage2_warmup_updates: int = 10
@@ -91,6 +92,10 @@ class CGBUFAConfig:
             raise ValueError("total_env_steps 必须为正整数")
         if not (0.0 <= float(self.stage1_ratio) <= 1.0):
             raise ValueError("stage1_ratio 必须在 [0, 1] 内")
+        if not (0.0 < float(self.gamma) <= 1.0):
+            raise ValueError("gamma 必须在 (0, 1] 内")
+        if float(self.potential_shaping_coef) < 0.0:
+            raise ValueError("potential_shaping_coef 不得为负")
         if float(self.reg_lambda) < 0.0:
             raise ValueError("reg_lambda 不得为负")
         if float(self.task_grounding_coef_stage2) < 0.0:
@@ -195,7 +200,7 @@ class _RunningRewardRMS:
 
 @dataclass
 class _RolloutItem:
-    """单步 CPU 轨迹记录（graph_snapshot 严禁常驻 CUDA）。"""
+    """单步 CPU 轨迹记录（graph_snapshot 与条件特征严禁常驻 CUDA）。"""
 
     state_feat_cpu: torch.Tensor
     time_feat_cpu: torch.Tensor
@@ -206,12 +211,53 @@ class _RolloutItem:
     old_value: float
     reward_norm: float
     reward_raw: float
+    reward_shaped: float
     done: bool
     target_branch: int | None
     frontier_worker_indices: tuple[int, ...]
+    frontier_worker_steps: tuple[
+        tuple[tuple[int, ...], tuple[int, ...], torch.Tensor, tuple[bool, ...]],
+        ...,
+    ]
     frontier_matched: bool | None
     advantage: float = 0.0
     returns: float = 0.0
+
+
+def _compute_makespan_potential(proxy: VisibleOnlyEnvProxy) -> float:
+    """严格零未来泄露的只读完工下界势能函数 Phi(s) = -lb / max(h0, 1e-3)。
+
+    仅访问 proxy.state_readonly（当前时刻、已排/在制/已完工任务已知时刻与已揭示 material_ready_time）
+    与 proxy.static_cache.remaining_cp_work（静态关键路径剩余尾长）。
+    """
+    state = proxy.state_readonly
+    now = float(state.current_time)
+    h0 = max(float(proxy.h0), 1e-3)
+    cp_tails = proxy.static_cache.remaining_cp_work
+    lb = now
+
+    for tk, task in state.tasks.items():
+        status = task.status
+        if status == TaskStatus.COMPLETED:
+            if task.actual_end is not None:
+                lb = max(lb, float(task.actual_end))
+        elif status in (TaskStatus.RUNNING, TaskStatus.RESERVED):
+            start_t = task.actual_start if task.actual_start is not None else task.scheduled_start
+            dur = (
+                task.execution_duration
+                if task.execution_duration is not None
+                else (task.standard_duration if task.standard_duration is not None else task.duration)
+            )
+            if start_t is not None:
+                lb = max(lb, float(start_t) + max(0.0, float(dur)))
+        else:
+            # UNREADY / READY / POSTPONED 未排任务：已知最早可开工时刻 + 静态剩余关键路径尾长
+            est_start = max(now, float(task.material_ready_time))
+            lb = max(lb, est_start + max(0.0, float(cp_tails.get(tk, 0.0))))
+
+    phi = float(-lb / h0)
+    assert math.isfinite(phi), f"势能函数产生非有限值: phi={phi}, lb={lb}, h0={h0}"
+    return phi
 
 
 def _flatten_grads(
@@ -313,12 +359,20 @@ class CGBUFATrainer:
 
     def _build_optimizer(self, *, stage: int) -> torch.optim.AdamW:
         lr = float(self.config.lr)
-        if self.config.mode == "cg_bufa" and stage == 2:
-            # 慢-快双时间尺度学习率：upper=lr, encoder=0.5*lr, lower=0.3*lr, critic=lr
+        if self.config.mode == "cg_bufa" and stage == 1:
+            # Stage 1 快尺度对齐底层选人/分支头：lower=3.0*lr, encoder=1.0*lr, upper 冻结
+            pg = [
+                {"name": "upper", "params": self.param_groups["upper"], "lr": lr},
+                {"name": "encoder", "params": self.param_groups["encoder"], "lr": 1.0 * lr},
+                {"name": "lower", "params": self.param_groups["lower"], "lr": 3.0 * lr},
+                {"name": "critic", "params": self.param_groups["critic"], "lr": lr},
+            ]
+        elif self.config.mode == "cg_bufa" and stage == 2:
+            # Stage 2 双时间尺度联合微调：upper=lr, encoder=0.5*lr, lower=0.5*lr, critic=lr
             pg = [
                 {"name": "upper", "params": self.param_groups["upper"], "lr": lr},
                 {"name": "encoder", "params": self.param_groups["encoder"], "lr": 0.5 * lr},
-                {"name": "lower", "params": self.param_groups["lower"], "lr": 0.3 * lr},
+                {"name": "lower", "params": self.param_groups["lower"], "lr": 0.5 * lr},
                 {"name": "critic", "params": self.param_groups["critic"], "lr": lr},
             ]
         else:
@@ -358,7 +412,7 @@ class CGBUFATrainer:
         warmup = max(1, int(self.config.stage2_warmup_updates))
         scale = min(1.0, float(self.stage2_updates + 1) / float(warmup))
         base_lr = float(self.config.lr)
-        mults = {"upper": 1.0, "encoder": 0.5, "lower": 0.3, "critic": 1.0}
+        mults = {"upper": 1.0, "encoder": 0.5, "lower": 0.5, "critic": 1.0}
         for group in self.optimizer.param_groups:
             name = str(group.get("name", "upper"))
             group["lr"] = base_lr * mults.get(name, 1.0) * (scale if name == "upper" else 1.0)
@@ -442,8 +496,11 @@ class CGBUFATrainer:
         """在 build_drl_training_specs 开放训练集上采集轨迹（全程 lazy_worker_only=True，零测试泄露）。"""
         self.actor.eval()
         items: list[_RolloutItem] = []
-        raw_rewards_batch: list[float] = []
+        shaped_rewards_batch: list[float] = []
         upper_temp = self.config.stage1_upper_temp if (self.config.mode == "cg_bufa" and self._current_stage == 1) else 1.0
+        shaping_coef = float(self.config.potential_shaping_coef)
+        gamma = float(self.config.gamma)
+        max_w = int(self.actor.max_station_workers)
 
         while len(items) < int(num_steps):
             spec = self.specs[self._spec_idx % len(self.specs)]
@@ -455,6 +512,7 @@ class CGBUFATrainer:
             ep_raw_ret = 0.0
 
             while not done and len(items) < int(num_steps) and ep_steps < 2000:
+                phi_prev = _compute_makespan_potential(proxy) if shaping_coef > 0.0 else 0.0
                 snap = proxy.build_model_snapshot(
                     self.actor, allow_postpone=True, lazy_worker_only=True
                 )
@@ -462,9 +520,13 @@ class CGBUFATrainer:
                     snap, upper_temp=upper_temp
                 )
 
-                # 计算 NS-CP 物理接地目标（仅针对当前选中的 1 道工序，零全盘开销）
+                # 计算 NS-CP 全序列条件前沿物理接地目标（仅针对当前选中的 1 道工序，零额外 completions() 开销）
                 target_branch: int | None = None
                 frontier_w_indices: tuple[int, ...] = ()
+                frontier_w_steps: tuple[
+                    tuple[tuple[int, ...], tuple[int, ...], torch.Tensor, tuple[bool, ...]],
+                    ...,
+                ] = ()
                 frontier_matched: bool | None = None
                 if rec.get("action_type") == "schedule" and rec.get("task_key"):
                     tk = str(rec["task_key"])
@@ -475,18 +537,57 @@ class CGBUFATrainer:
                         st_wids = tuple(int(w) for w in rec.get("station_worker_ids", ()))
                         if proj.best_team and st_wids:
                             idx_map = {w: idx for idx, w in enumerate(st_wids)}
-                            frontier_w_indices = tuple(
-                                idx_map[w] for w in proj.best_team if w in idx_map
+                            # 按 st_wids 索引顺序固定排列目标班组，保证多人条件前缀确定可复现
+                            target_team = tuple(
+                                sorted(
+                                    (int(w) for w in proj.best_team if int(w) in idx_map),
+                                    key=lambda w: idx_map[w],
+                                )
                             )
+                            frontier_w_indices = tuple(idx_map[w] for w in target_team)
                             chosen_team = tuple(int(w) for w in rec.get("chosen_team", ()))
                             frontier_matched = set(chosen_team) == set(proj.best_team)
+
+                            steps_buf: list[
+                                tuple[tuple[int, ...], tuple[int, ...], torch.Tensor, tuple[bool, ...]]
+                            ] = []
+                            for step_idx in range(len(target_team)):
+                                prefix_wids = target_team[:step_idx]
+                                prefix_indices = tuple(idx_map[w] for w in prefix_wids)
+                                rem_indices = tuple(idx_map[w] for w in target_team[step_idx:])
+                                raw_feat_s = (
+                                    proj.raw_table.worker_features(
+                                        st_wids,
+                                        prefix_wids,
+                                        float(snap.current_time),
+                                        float(snap.h0),
+                                        max_w,
+                                    )
+                                    .detach()
+                                    .cpu()
+                                    .clone()
+                                )
+                                valid_wids = set(proxy.valid_team_workers(tk, prefix_wids))
+                                valid_mask_s = tuple(
+                                    (i < len(st_wids) and st_wids[i] in valid_wids)
+                                    for i in range(max_w)
+                                )
+                                steps_buf.append(
+                                    (prefix_indices, rem_indices, raw_feat_s, valid_mask_s)
+                                )
+                            frontier_w_steps = tuple(steps_buf)
 
                 prev_cost = float(env.cumulative_cost)
                 _, _, terminated, truncated, _ = env.step(act)
                 done = bool(terminated or truncated)
                 raw_r = -(float(env.cumulative_cost) - prev_cost)
                 ep_raw_ret += raw_r
-                raw_rewards_batch.append(raw_r)
+                if shaping_coef > 0.0:
+                    phi_next = _compute_makespan_potential(proxy)
+                    shaped_r = raw_r + shaping_coef * (gamma * phi_next - phi_prev)
+                else:
+                    shaped_r = raw_r
+                shaped_rewards_batch.append(shaped_r)
 
                 items.append(
                     _RolloutItem(
@@ -499,9 +600,11 @@ class CGBUFATrainer:
                         old_value=val,
                         reward_norm=0.0,
                         reward_raw=raw_r,
+                        reward_shaped=shaped_r,
                         done=done,
                         target_branch=target_branch,
                         frontier_worker_indices=frontier_w_indices,
+                        frontier_worker_steps=frontier_w_steps,
                         frontier_matched=frontier_matched,
                     )
                 )
@@ -518,10 +621,10 @@ class CGBUFATrainer:
                 with torch.inference_mode():
                     _, _, last_v, _ = self.actor.select_snapshot(snap_end, deterministic=True)
 
-        # 更新在线奖励标准化器并计算 GAE 优势与回报
-        self.reward_rms.update(raw_rewards_batch)
+        # 更新在线奖励标准化器并计算 GAE 优势与回报（使用塑形后奖励，ep_raw_ret 仍记录真实未塑形回报）
+        self.reward_rms.update(shaped_rewards_batch)
         for it in items:
-            it.reward_norm = self.reward_rms.normalize(it.reward_raw)
+            it.reward_norm = self.reward_rms.normalize(it.reward_shaped)
 
         gae = 0.0
         next_val = float(last_v)
@@ -580,12 +683,10 @@ class CGBUFATrainer:
                 b_target = torch.tensor(int(it.target_branch), dtype=torch.long, device=self.device)
                 lower_losses.append(F.cross_entropy(b_logits.unsqueeze(0), b_target.unsqueeze(0)))
 
-                # 2. worker_head 与 NS-CP project_frontier.best_team 的置换不变集合对数似然对齐
+                # 2. worker_head 与 NS-CP project_frontier.best_team 的全序列条件前沿集合对数似然对齐
                 if (
-                    it.frontier_worker_indices
+                    it.frontier_worker_steps
                     and rec.get("branch") == int(ActionBranch.STATION_EXECUTE)
-                    and rec.get("query_worker_features")
-                    and rec.get("worker_valid_masks")
                 ):
                     num_st = int(rec["num_st_workers"])
                     w_node_ids = rec.get("worker_node_indices", ())
@@ -596,28 +697,45 @@ class CGBUFATrainer:
                         if (worker_nodes is not None and w_node_ids)
                         else None
                     )
-                    empty_mask = torch.zeros(self.actor.max_station_workers, dtype=torch.float32, device=self.device)
-                    w_logits = self.actor._worker_logits(
-                        e_ctx,
-                        chosen_task_embed,
-                        empty_mask,
-                        rec["query_worker_features"][0],
-                        w_bias,
-                        num_st,
-                    )
-                    valid_mask = torch.as_tensor(
-                        rec["worker_valid_masks"][0], dtype=torch.bool, device=self.device
-                    )
-                    w_logits = self.actor._apply_worker_selection_mask(
-                        w_logits, valid_mask, task_key=str(rec["task_key"]), step_index=0
-                    )
-                    log_probs_w = F.log_softmax(w_logits, dim=-1)
-                    legal_targets = [idx for idx in it.frontier_worker_indices if bool(valid_mask[idx])]
-                    if legal_targets:
-                        target_lps = log_probs_w[torch.as_tensor(legal_targets, device=self.device)]
-                        # 集合概率 P(w in T^*) = sum_{w in T^*} p(w) 的负对数似然
-                        set_nll = -torch.logsumexp(target_lps, dim=0)
-                        lower_losses.append(set_nll)
+                    step_nlls: list[torch.Tensor] = []
+                    for prefix_indices, rem_indices, raw_feat_s, valid_mask_s in it.frontier_worker_steps:
+                        selected_mask = torch.zeros(
+                            self.actor.max_station_workers,
+                            dtype=e_ctx.dtype,
+                            device=self.device,
+                        )
+                        if prefix_indices:
+                            selected_mask[list(prefix_indices)] = 1.0
+                        w_logits = self.actor._worker_logits(
+                            e_ctx,
+                            chosen_task_embed,
+                            selected_mask,
+                            raw_feat_s,
+                            w_bias,
+                            num_st,
+                        )
+                        valid_mask = torch.as_tensor(
+                            valid_mask_s, dtype=torch.bool, device=self.device
+                        )
+                        if not bool(valid_mask.any().item()):
+                            continue
+                        w_logits = self.actor._apply_worker_selection_mask(
+                            w_logits,
+                            valid_mask,
+                            task_key=str(rec["task_key"]),
+                            step_index=len(prefix_indices),
+                        )
+                        log_probs_w = F.log_softmax(w_logits.float(), dim=-1)
+                        legal_targets = [idx for idx in rem_indices if bool(valid_mask[idx])]
+                        num_valid = int(valid_mask.sum().item())
+                        if legal_targets and len(legal_targets) < num_valid:
+                            target_lps = log_probs_w[
+                                torch.as_tensor(legal_targets, device=self.device)
+                            ]
+                            # 置换不变前缀集合概率 P(w in T^* \ prefix) 的负对数似然
+                            step_nlls.append(-torch.logsumexp(target_lps, dim=0))
+                    if step_nlls:
+                        lower_losses.append(torch.stack(step_nlls).mean())
 
             # 3. Stage 2 上层 task_head 零被迫后移违约边界接地（仅混合安全/陷阱候选步触发，独立加权）
             if task_coef > 0.0:
