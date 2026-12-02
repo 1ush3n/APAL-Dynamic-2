@@ -27,7 +27,7 @@ from scripts.work3.run_cg_bufa_train_and_eval import (
 
 
 def test_param_groups_completeness_and_stage1_strict_freeze(tmp_path: Path) -> None:
-    """验证 4 组参数无漏无重覆盖全部参数；Stage 1 更新后 upper 权重逐位不变、缓冲图常驻 CPU。"""
+    """验证 4 组参数无漏无重覆盖全部参数；Stage 1 纯净物理接地仅更新 lower，upper/encoder/critic 逐位不变且 value_loss==0。"""
     cfg = CGBUFAConfig(
         mode="cg_bufa",
         seed=43,
@@ -47,21 +47,29 @@ def test_param_groups_completeness_and_stage1_strict_freeze(tmp_path: Path) -> N
     upper_before = [p.detach().clone() for p in trainer.param_groups["upper"]]
     lower_before = [p.detach().clone() for p in trainer.param_groups["lower"]]
     enc_before = [p.detach().clone() for p in trainer.param_groups["encoder"]]
+    critic_before = [p.detach().clone() for p in trainer.param_groups["critic"]]
 
     items = trainer.collect_rollout(16)
     trainer.env_steps += len(items)
     metrics = trainer.update_from_rollout(items)
     assert metrics["stage"] == 1
+    assert metrics["policy_loss"] == 0.0
+    assert metrics["value_loss"] == 0.0
+    assert metrics["grad_cosine_upper_lower"] == 0.0
 
-    # Stage 1：upper_params 必须逐位不变且无梯度
-    for p, p0 in zip(trainer.param_groups["upper"], upper_before, strict=True):
-        assert p.requires_grad is False
-        assert p.grad is None
-        assert torch.equal(p.detach(), p0), "Stage 1 冻结的 upper_params 发生了意外变动！"
+    # Stage 1 纯净物理接地：upper / encoder / critic 必须全部冻结、无梯度且逐位不变
+    for grp_name, before in (
+        ("upper", upper_before),
+        ("encoder", enc_before),
+        ("critic", critic_before),
+    ):
+        for p, p0 in zip(trainer.param_groups[grp_name], before, strict=True):
+            assert p.requires_grad is False
+            assert p.grad is None
+            assert torch.equal(p.detach(), p0), f"Stage 1 冻结的 {grp_name} 发生了意外变动！"
 
-    # lower 与 encoder 必须正常更新
+    # lower 必须正常更新
     assert any(not torch.equal(p.detach(), p0) for p, p0 in zip(trainer.param_groups["lower"], lower_before, strict=True))
-    assert any(not torch.equal(p.detach(), p0) for p, p0 in zip(trainer.param_groups["encoder"], enc_before, strict=True))
 
     # 防 PyG 原地 .to() 泄漏：缓冲图更新后必须仍驻留 CPU
     for it in items:
@@ -71,7 +79,7 @@ def test_param_groups_completeness_and_stage1_strict_freeze(tmp_path: Path) -> N
 
 
 def test_stage2_unfreeze_regen_reg_and_grad_cosine_diag(tmp_path: Path) -> None:
-    """验证 Stage 2 解冻后 upper 更新、Regenerative Regularization 数学精确性与梯度余弦有限性。"""
+    """验证 Stage 2 四组全解冻并正常更新、Regenerative Regularization 数学精确性与梯度余弦有限性。"""
     cfg = CGBUFAConfig(
         mode="cg_bufa",
         seed=43,
@@ -88,7 +96,8 @@ def test_stage2_unfreeze_regen_reg_and_grad_cosine_diag(tmp_path: Path) -> None:
     trainer.env_steps = trainer.stage1_end_steps
     trainer._maybe_transition_to_stage2()
     assert trainer._current_stage == 2
-    assert all(p.requires_grad for p in trainer.param_groups["upper"])
+    for grp_name in ("upper", "encoder", "lower", "critic"):
+        assert all(p.requires_grad for p in trainer.param_groups[grp_name])
 
     # 验证 Regenerative Regularization 初始为 0，扰动参数后精确等于 reg_lambda * sum(||p - p_init||^2)
     assert float(trainer.compute_regenerative_loss().item()) == 0.0
@@ -104,12 +113,19 @@ def test_stage2_unfreeze_regen_reg_and_grad_cosine_diag(tmp_path: Path) -> None:
     assert float(trainer.compute_regenerative_loss().item()) == 0.0
     trainer.config.reg_lambda = 1e-2
 
-    upper_before = [p.detach().clone() for p in trainer.param_groups["upper"]]
+    before_by_grp = {
+        g: [p.detach().clone() for p in trainer.param_groups[g]]
+        for g in ("upper", "encoder", "lower", "critic")
+    }
     items = trainer.collect_rollout(16)
     trainer.env_steps += len(items)
     metrics = trainer.update_from_rollout(items)
     assert metrics["stage"] == 2
-    assert any(not torch.equal(p.detach(), p0) for p, p0 in zip(trainer.param_groups["upper"], upper_before, strict=True))
+    for grp_name, before in before_by_grp.items():
+        assert any(
+            not torch.equal(p.detach(), p0)
+            for p, p0 in zip(trainer.param_groups[grp_name], before, strict=True)
+        ), f"Stage 2 解冻后 {grp_name} 未发生更新！"
     assert math.isfinite(metrics["grad_cosine_upper_lower"])
     assert -1.0001 <= metrics["grad_cosine_upper_lower"] <= 1.0001
     assert 0.0 <= metrics["dormant_ratio"] <= 1.0
@@ -271,18 +287,17 @@ def test_multi_worker_full_sequence_frontier_grounding(tmp_path: Path) -> None:
         ppo_epochs=1,
         minibatch_size=8,
     )
-    # 核验 3A-v2 默认超参
-    assert cfg.gamma == 1.0
-    assert cfg.potential_shaping_coef == 0.20
+    # 核验 3A-v3 默认超参（回归原生增量奖励 gamma=0.995, potential_shaping_coef=0.0）
+    assert cfg.gamma == 0.995
+    assert cfg.potential_shaping_coef == 0.0
     assert cfg.grounding_coef_stage1 == 2.0
     assert cfg.grounding_coef_stage2 == 0.5
     assert cfg.task_grounding_coef_stage2 == 0.5
 
     trainer = CGBUFATrainer(cfg, out_dir=tmp_path / "multi_worker_grounding")
-    # 核验 Stage 1 快尺度学习率配置（lower=3.0*lr, encoder=1.0*lr）
+    # 核验 Stage 1 快尺度学习率配置（lower=5.0*lr）
     lr_by_name = {g["name"]: float(g["lr"]) for g in trainer.optimizer.param_groups}
-    assert math.isclose(lr_by_name["lower"], 3.0 * cfg.lr, rel_tol=1e-6)
-    assert math.isclose(lr_by_name["encoder"], 1.0 * cfg.lr, rel_tol=1e-6)
+    assert math.isclose(lr_by_name["lower"], 5.0 * cfg.lr, rel_tol=1e-6)
 
     multi_items = []
     for _ in range(4):

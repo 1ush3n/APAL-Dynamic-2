@@ -67,9 +67,9 @@ class CGBUFAConfig:
     stage1_ratio: float = 0.25
     lr: float = 3e-4
     reg_lambda: float = 1e-4
-    gamma: float = 1.0
+    gamma: float = 0.995
     gae_lambda: float = 0.95
-    potential_shaping_coef: float = 0.20
+    potential_shaping_coef: float = 0.0
     clip_eps: float = 0.20
     vf_coef: float = 0.50
     ent_coef_start: float = 0.02
@@ -360,11 +360,11 @@ class CGBUFATrainer:
     def _build_optimizer(self, *, stage: int) -> torch.optim.AdamW:
         lr = float(self.config.lr)
         if self.config.mode == "cg_bufa" and stage == 1:
-            # Stage 1 快尺度对齐底层选人/分支头：lower=3.0*lr, encoder=1.0*lr, upper 冻结
+            # Stage 1 纯净 NS-CP 物理接地：仅 lower 以快尺度 5.0*lr 对齐，其余三组冻结
             pg = [
                 {"name": "upper", "params": self.param_groups["upper"], "lr": lr},
-                {"name": "encoder", "params": self.param_groups["encoder"], "lr": 1.0 * lr},
-                {"name": "lower", "params": self.param_groups["lower"], "lr": 3.0 * lr},
+                {"name": "encoder", "params": self.param_groups["encoder"], "lr": lr},
+                {"name": "lower", "params": self.param_groups["lower"], "lr": 5.0 * lr},
                 {"name": "critic", "params": self.param_groups["critic"], "lr": lr},
             ]
         elif self.config.mode == "cg_bufa" and stage == 2:
@@ -386,14 +386,14 @@ class CGBUFATrainer:
 
     def _apply_stage_freeze(self, *, stage: int) -> None:
         self._current_stage = int(stage)
-        freeze_upper = self.config.mode == "cg_bufa" and stage == 1
-        for p in self.param_groups["upper"]:
-            p.requires_grad_(not freeze_upper)
-            if freeze_upper:
-                p.grad = None
-        for grp_name in ("encoder", "lower", "critic"):
+        pure_stage1 = self.config.mode == "cg_bufa" and stage == 1
+        for grp_name in ("upper", "encoder", "critic"):
             for p in self.param_groups[grp_name]:
-                p.requires_grad_(True)
+                p.requires_grad_(not pure_stage1)
+                if pure_stage1:
+                    p.grad = None
+        for p in self.param_groups["lower"]:
+            p.requires_grad_(True)
 
     def _maybe_transition_to_stage2(self) -> None:
         if (
@@ -867,6 +867,33 @@ class CGBUFATrainer:
                 self._update_stage2_warmup_lr()
                 self.optimizer.zero_grad(set_to_none=True)
 
+                if self.config.mode == "cg_bufa" and self._current_stage == 1:
+                    # Stage 1 纯净 NS-CP 物理接地：跳过 PPO/Critic/熵/梯度余弦，仅更新 lower_params
+                    with torch.amp.autocast(
+                        device_type=self.device.type,
+                        dtype=torch.bfloat16 if self.use_bf16 else torch.float32,
+                        enabled=self.use_bf16,
+                    ):
+                        grd_loss = (
+                            self._compute_grounding_loss(batch)
+                            if grounding_coef > 0.0
+                            else torch.zeros((), device=self.device, dtype=torch.float32)
+                        )
+                    total_loss = grd_loss
+                    if total_loss.requires_grad:
+                        total_loss.backward()
+                        trainable = [p for p in self.actor.parameters() if p.requires_grad]
+                        torch.nn.utils.clip_grad_norm_(
+                            trainable, max_norm=float(self.config.max_grad_norm)
+                        )
+                        self.optimizer.step()
+                    self.updates += 1
+                    pol_losses.append(0.0)
+                    val_losses.append(0.0)
+                    grd_losses.append(float(grd_loss.detach().item()))
+                    ent_vals.append(0.0)
+                    continue
+
                 with torch.amp.autocast(
                     device_type=self.device.type,
                     dtype=torch.bfloat16 if self.use_bf16 else torch.float32,
@@ -938,12 +965,7 @@ class CGBUFATrainer:
                         )
                         grad_cosines.append(cos_val)
 
-                    if self.config.mode == "cg_bufa" and self._current_stage == 1:
-                        # Stage 1：严格仅优化底层 PPO + 价值 + 物理接地（upper_params 已冻结）
-                        pol_used = loss_lo
-                    else:
-                        pol_used = loss_tot
-
+                    pol_used = loss_tot
                     total_loss = (
                         pol_used
                         + self.config.vf_coef * val_loss
