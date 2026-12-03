@@ -113,6 +113,7 @@ class ConstraintDomainPlugin(ABC):
         task_key: str,
         *,
         lazy: bool = True,
+        cached_table: Any | None = None,
     ) -> FrontierProjection:
         """计算单道任务在当前状态下的可行前沿投影。"""
 
@@ -152,8 +153,11 @@ class NSCPInterface:
         task_key: str,
         *,
         lazy: bool = True,
+        cached_table: Any | None = None,
     ) -> FrontierProjection:
-        return self._plugin.project_frontier(state, task_key, lazy=lazy)
+        return self._plugin.project_frontier(
+            state, task_key, lazy=lazy, cached_table=cached_table
+        )
 
     def compute_physical_tension(
         self,

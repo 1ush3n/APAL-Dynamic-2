@@ -441,3 +441,219 @@ def test_unbiased_gamma_one_and_potential_shaping_smoke(tmp_path: Path) -> None:
     assert summary["cold_replay"]["max_abs_err_J"] == 0.0
     assert summary["cold_replay"]["max_err_postpones"] == 0
     assert summary["integrity_end"]["unchanged"] is True
+
+
+def test_fused_forward_and_micro_batch_grad_equivalence(tmp_path: Path) -> None:
+    """验证融合单遍前向 + 非整除 micro_batch_size 梯度累积与无切分全批梯度误差 < 1e-5。"""
+    cfg = CGBUFAConfig(
+        mode="cg_bufa",
+        seed=43,
+        total_env_steps=64,
+        stage1_ratio=0.5,
+        reg_lambda=1e-3,
+        rollout_steps=16,
+        ppo_epochs=1,
+        minibatch_size=16,
+        micro_batch_size=5,  # 故意非整除 (5+5+5+1=16)
+        use_bf16=False,
+    )
+    trainer = CGBUFATrainer(cfg, out_dir=tmp_path / "grad_equiv")
+    # 切换至 Stage 2 全解冻，且给 upper 加轻微扰动使 reg_loss 亦非零
+    trainer.env_steps = trainer.stage1_end_steps
+    trainer._maybe_transition_to_stage2()
+    with torch.no_grad():
+        trainer.param_groups["upper"][0].add_(0.05)
+
+    items = trainer.collect_rollout(16)
+    # 在不破坏所选 task_idx 原有 (can_reserve, can_postpone) 的前提下构造混合安全/陷阱候选步
+    for it in items:
+        rec = it.record_cpu
+        if rec.get("action_type") == "schedule" and len(rec.get("candidate_branch_masks", ())) >= 2:
+            masks = list(rec["candidate_branch_masks"])
+            t_idx = int(rec["task_idx"])
+            other_idx = 0 if t_idx != 0 else 1
+            masks[other_idx] = (not bool(masks[t_idx][0]), True)
+            rec["candidate_branch_masks"] = tuple(masks)
+            break
+
+    trainer.actor.train()
+    ent_coef = trainer._current_ent_coef()
+    low_c = trainer._current_grounding_coef()
+    tsk_c = float(trainer.config.task_grounding_coef_stage2)
+
+    # 参考路径 A：无切分全批（原生 evaluate_action_log_probs + 独立 _compute_grounding_loss）
+    trainer.actor.zero_grad(set_to_none=True)
+    loss_tot_ref, _, _, val_ref, ent_ref = trainer._compute_batch_upper_lower_ppo_losses(items)
+    grd_ref = trainer._compute_grounding_loss(items)
+    reg_ref = trainer.compute_regenerative_loss()
+    total_ref = loss_tot_ref + cfg.vf_coef * val_ref - ent_coef * ent_ref + grd_ref + reg_ref
+    total_ref.backward()
+    grads_ref = {
+        name: (p.grad.detach().clone() if p.grad is not None else torch.zeros_like(p))
+        for name, p in trainer.actor.named_parameters()
+    }
+
+    # 优化路径 B：共享单遍融合前向 + micro_batch_size=5 梯度累积
+    trainer.actor.zero_grad(set_to_none=True)
+    tot_low, tot_task = trainer._count_grounding_terms(items, lower_coef=low_c, task_coef=tsk_c)
+    total_fused_val = 0.0
+    for ms in range(0, len(items), 5):
+        mb = items[ms : ms + 5]
+        lt, _, _, vl, em, gl = trainer._forward_fused_ppo_and_grounding(
+            mb,
+            lower_coef=low_c,
+            task_coef=tsk_c,
+            total_batch_size=len(items),
+            total_lower_terms=tot_low,
+            total_task_terms=tot_task,
+            use_pcgrad_surr=False,
+        )
+        part = lt + cfg.vf_coef * vl - ent_coef * em + gl
+        total_fused_val += float(part.detach().item())
+        part.backward()
+    reg_fused = trainer.compute_regenerative_loss()
+    total_fused_val += float(reg_fused.detach().item())
+    reg_fused.backward()
+
+    assert abs(total_fused_val - float(total_ref.detach().item())) < 1e-5
+    max_grad_diff = 0.0
+    for name, p in trainer.actor.named_parameters():
+        g_cur = p.grad.detach() if p.grad is not None else torch.zeros_like(p)
+        diff = float((g_cur - grads_ref[name]).abs().max().item())
+        if diff > max_grad_diff:
+            max_grad_diff = diff
+    assert max_grad_diff < 1e-5, f"融合前向+微批累积梯度误差超限: max_grad_diff={max_grad_diff}"
+
+
+def test_periodic_atomic_latest_checkpoint_and_resume(tmp_path: Path) -> None:
+    """验证 --save-every-steps 原子落盘 checkpoints/latest.pt、0 关闭、以及 --resume 无缝续训。"""
+    # 1. save_every_steps=0 关闭时不生成 latest.pt
+    cfg_off = CGBUFAConfig(
+        mode="cg_bufa",
+        seed=43,
+        total_env_steps=32,
+        stage1_ratio=0.5,
+        stage1_grounding_epochs=1,
+        rollout_steps=16,
+        ppo_epochs=1,
+        minibatch_size=8,
+        micro_batch_size=4,
+        save_every_steps=0,
+    )
+    t_off = CGBUFATrainer(cfg_off, out_dir=tmp_path / "ckpt_off")
+    t_off.train()
+    assert not (tmp_path / "ckpt_off" / "checkpoints" / "latest.pt").exists()
+
+    # 2. save_every_steps=32 周期原子覆写 checkpoints/latest.pt，且无 .pt.tmp 残留
+    cfg_on = CGBUFAConfig(
+        mode="cg_bufa",
+        seed=43,
+        total_env_steps=64,
+        stage1_ratio=0.5,
+        stage1_grounding_epochs=1,
+        rollout_steps=32,
+        ppo_epochs=1,
+        minibatch_size=16,
+        micro_batch_size=8,
+        save_every_steps=32,
+    )
+    out_on = tmp_path / "ckpt_on"
+    t_on = CGBUFATrainer(cfg_on, out_dir=out_on)
+    res1 = t_on.train()
+    latest_path = out_on / "checkpoints" / "latest.pt"
+    assert res1["end_env_steps"] == 64
+    assert latest_path.is_file()
+    assert not latest_path.with_suffix(".pt.tmp").exists()
+
+    # 3. 从 latest.pt 无缝续训至 96 步
+    cfg_resume = CGBUFAConfig(
+        mode="cg_bufa",
+        seed=43,
+        total_env_steps=96,
+        stage1_ratio=0.5,
+        stage1_grounding_epochs=1,
+        rollout_steps=32,
+        ppo_epochs=1,
+        minibatch_size=16,
+        micro_batch_size=8,
+        save_every_steps=32,
+    )
+    t_res = CGBUFATrainer(cfg_resume, out_dir=tmp_path / "ckpt_resumed")
+    res2 = t_res.train(resume_from=latest_path)
+    assert res2["start_env_steps"] == 64
+    assert res2["end_env_steps"] == 96
+    assert t_res._current_stage == 2
+    assert (tmp_path / "ckpt_resumed" / "checkpoints" / "latest.pt").is_file()
+
+
+def test_stage1_cap_cosine_lr_specs_shuffle_huber_and_cached_table(tmp_path: Path) -> None:
+    """验证 stage1_max_steps 封顶、stage1_query_lr 余弦退火、specs 确定性交错打乱、Huber val_loss 与 cached_table 0.0 等价。"""
+    # 1. stage1_max_steps=1536 封顶：4k->1024，32k(0.125)->1536
+    t_4k = CGBUFATrainer(
+        CGBUFAConfig(mode="cg_bufa", seed=43, total_env_steps=4096, stage1_ratio=0.25),
+        out_dir=tmp_path / "cap_4k",
+    )
+    t_32k = CGBUFATrainer(
+        CGBUFAConfig(mode="cg_bufa", seed=43, total_env_steps=32768, stage1_ratio=0.125),
+        out_dir=tmp_path / "cap_32k",
+    )
+    assert t_4k.stage1_end_steps == 1024
+    assert t_32k.stage1_end_steps == 1536
+
+    # 2. Stage 1 lower_query 学习率平滑余弦退火（0.08 -> 0.005）
+    lr0 = t_4k._update_stage1_query_lr(progress=0.0)
+    lr_mid = t_4k._update_stage1_query_lr(progress=0.5)
+    lr1 = t_4k._update_stage1_query_lr(progress=1.0)
+    assert math.isclose(lr0, 0.08, rel_tol=1e-6)
+    assert math.isclose(lr_mid, 0.0425, rel_tol=1e-6)
+    assert math.isclose(lr1, 0.005, rel_tol=1e-6)
+    opt_q = next(g for g in t_4k.optimizer.param_groups if g["name"] == "lower_query")
+    assert math.isclose(float(opt_q["lr"]), 0.005, rel_tol=1e-6)
+
+    # 3. specs 确定性交错打乱：同种子可复现，且 680/283 逐局交错
+    assert t_4k._spec_order == t_32k._spec_order
+    scales_first_6 = [str(t_4k.specs[i]["dataset_scale"]) for i in t_4k._spec_order[:6]]
+    assert set(scales_first_6[:2]) == {"680", "283"}
+    assert scales_first_6[0] != scales_first_6[1]
+
+    # 4. Huber val_loss 抗离群尖峰
+    items = t_4k.collect_rollout(4)
+    for it in items:
+        it.returns = 100.0
+    _, _, _, val_huber, _ = t_4k._compute_batch_upper_lower_ppo_losses(items)
+    # 裸 MSE 约 10000，Huber(beta=1.0) 约 ~100，严格压制平方爆炸
+    assert float(val_huber.detach().item()) < 200.0
+
+    # 5. cached_table 复用：数值 0.0 逐位等价且零额外 completions() 调用
+    from apal.envs.work3.scheduling_queries import SchedulingQueries
+
+    env = build_work3_env(t_4k.specs[0], weights=WORK3_OFFICIAL_WEIGHTS)
+    proxy = VisibleOnlyEnvProxy(env)
+    snap = proxy.build_model_snapshot(t_4k.actor, allow_postpone=True, lazy_worker_only=True)
+    tk = snap.candidate_task_keys[0]
+    lazy_tbl = snap.query_tables[0]
+    lazy_tbl.materialize()
+
+    orig_comp = SchedulingQueries.completions
+    comp_count = 0
+
+    def _counted_comp(self_q, *a, **kw):
+        nonlocal comp_count
+        comp_count += 1
+        return orig_comp(self_q, *a, **kw)
+
+    SchedulingQueries.completions = _counted_comp  # type: ignore[method-assign]
+    try:
+        proj_cached = t_4k.nscp.project_frontier(proxy, tk, lazy=True, cached_table=lazy_tbl)
+        calls_with_cache = comp_count
+        proj_fresh = t_4k.nscp.project_frontier(proxy, tk, lazy=True)
+        calls_without_cache = comp_count - calls_with_cache
+    finally:
+        SchedulingQueries.completions = orig_comp  # type: ignore[method-assign]
+
+    assert calls_with_cache == 0
+    assert calls_without_cache == 1
+    assert proj_cached.best_team == proj_fresh.best_team
+    assert proj_cached.earliest_start == proj_fresh.earliest_start
+    assert proj_cached.earliest_end == proj_fresh.earliest_end
+    assert proj_cached.feasible_branch_mask == proj_fresh.feasible_branch_mask

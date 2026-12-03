@@ -83,25 +83,33 @@ class APALConstraintPlugin(ConstraintDomainPlugin):
         task_key: str,
         *,
         lazy: bool = True,
+        cached_table: Any | None = None,
     ) -> FrontierProjection:
-        """基于 SchedulingQueries / LazyCompletionTable 计算单道工序的零误差可行前沿投影。"""
+        """基于 SchedulingQueries / LazyCompletionTable 计算单道工序的零误差可行前沿投影。
+
+        若调用方在同状态快照中已物化对应 task_key 的 CompletionTable / LazyCompletionTable，
+        可通过 cached_table 零重复 completions() 安全复用（数值 0.0 等价）。
+        """
         env = _unwrap_env(state)
         if task_key not in env.state.tasks:
             raise KeyError(f"工序不存在: {task_key}")
         task = env.state.tasks[task_key]
         can_reserve, can_postpone = env.get_action_branch_mask(task)
 
-        query = SchedulingQueries(env)
-        if lazy:
-            table: Any = LazyCompletionTable(
-                task_key,
-                env,
-                query,
-                in_scope=True,
-                skip_task_level_best=False,
-            )
+        if cached_table is not None and str(getattr(cached_table, "task_key", "")) == str(task_key):
+            table: Any = cached_table
         else:
-            table = query.completions(task_key)
+            query = SchedulingQueries(env)
+            if lazy:
+                table = LazyCompletionTable(
+                    task_key,
+                    env,
+                    query,
+                    in_scope=True,
+                    skip_task_level_best=False,
+                )
+            else:
+                table = query.completions(task_key)
 
         cond = table.best((), 0)
         station_workers = tuple(

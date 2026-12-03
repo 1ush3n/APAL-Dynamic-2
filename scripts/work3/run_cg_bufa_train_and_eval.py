@@ -122,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--gamma", type=float, default=0.995)
     parser.add_argument("--potential-shaping-coef", type=float, default=0.0)
+    parser.add_argument("--save-every-steps", type=int, default=4096)
     parser.add_argument("--rollout-steps", type=int, default=256)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
@@ -152,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
         lr=float(args.lr),
         gamma=float(args.gamma),
         potential_shaping_coef=float(args.potential_shaping_coef),
+        save_every_steps=int(args.save_every_steps),
         rollout_steps=rollout_steps,
         ppo_epochs=2 if args.smoke else 4,
         minibatch_size=32,
@@ -225,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
             "lr": float(args.lr),
             "gamma": float(args.gamma),
             "potential_shaping_coef": float(args.potential_shaping_coef),
+            "save_every_steps": int(args.save_every_steps),
         },
         "train": train_res,
         "cold_replay": cold_res,
