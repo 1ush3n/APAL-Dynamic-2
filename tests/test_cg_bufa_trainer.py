@@ -657,3 +657,133 @@ def test_stage1_cap_cosine_lr_specs_shuffle_huber_and_cached_table(tmp_path: Pat
     assert proj_cached.earliest_start == proj_fresh.earliest_start
     assert proj_cached.earliest_end == proj_fresh.earliest_end
     assert proj_cached.feasible_branch_mask == proj_fresh.feasible_branch_mask
+
+
+def test_pcgrad_all_advance_microbatch_zero_grad_guard(tmp_path: Path) -> None:
+    """验证全 advance 空梯度微批下 e2e_pcgrad_ppo 与非 PCGrad 诊断余弦均不抛 RuntimeError，且纯 CPU 无 inference 张量错误。"""
+    for mode in ("e2e_pcgrad_ppo", "cg_bufa"):
+        cfg = CGBUFAConfig(
+            mode=mode,
+            seed=43,
+            total_env_steps=32,
+            stage1_ratio=0.0,
+            rollout_steps=8,
+            ppo_epochs=1,
+            minibatch_size=8,
+            micro_batch_size=4,
+            use_bf16=False,
+        )
+        # 显式测纯 CPU 路径，同时覆盖 collect_rollout 中 torch.no_grad() 的无卡兼容性
+        trainer = CGBUFATrainer(cfg, out_dir=tmp_path / f"zero_grad_{mode}", device="cpu")
+        items = trainer.collect_rollout(8)
+        # 先确认真实采样样本在纯 CPU 上无 inference 标记可正常反传
+        trainer.env_steps += len(items)
+        metrics_real = trainer.update_from_rollout(items)
+        assert math.isfinite(metrics_real["policy_loss"])
+
+        # 再将全部样本改为 forced_advance（loss_up / loss_lo 的 requires_grad 严格为 False）
+        adv_items = []
+        for it in items:
+            rec_adv = dict(it.record_cpu)
+            rec_adv["action_type"] = "forced_advance"
+            rec_adv["advance_available"] = False
+            adv_items.append(type(it)(**{**it.__dict__, "record_cpu": rec_adv, "target_branch": None}))
+
+        metrics_adv = trainer.update_from_rollout(adv_items)
+        assert math.isfinite(metrics_adv["policy_loss"])
+        assert math.isfinite(metrics_adv["value_loss"])
+        assert math.isfinite(metrics_adv["grad_cosine_upper_lower"])
+        for p in trainer.actor.parameters():
+            assert bool(torch.isfinite(p).all())
+
+
+def test_stage2_cosine_lr_decay_and_resume_continuity(tmp_path: Path) -> None:
+    """验证 Stage 2 余弦退火单调下降、32k->65k 续训平滑衔接，以及零泄露训练内验证与 best.pt 持久化。"""
+    # 1. Stage 2 余弦退火单调性与 min_ratio=1.0 退化等价性
+    cfg_const = CGBUFAConfig(
+        mode="cg_bufa",
+        seed=43,
+        total_env_steps=32768,
+        stage1_ratio=0.125,
+        stage2_min_lr_ratio=1.0,
+    )
+    t_const = CGBUFATrainer(cfg_const, out_dir=tmp_path / "s2_const", device="cpu")
+    t_const.env_steps = t_const.stage1_end_steps
+    t_const._maybe_transition_to_stage2()
+    t_const.stage2_updates = 100
+    t_const.env_steps = 32768
+    t_const._update_stage2_warmup_lr()
+    lrs_const = {g["name"]: float(g["lr"]) for g in t_const.optimizer.param_groups}
+    assert math.isclose(lrs_const["upper"], cfg_const.lr, rel_tol=1e-6)
+    assert math.isclose(lrs_const["lower_query"], 0.01, rel_tol=1e-6)
+
+    cfg_cos = CGBUFAConfig(
+        mode="cg_bufa",
+        seed=43,
+        total_env_steps=32768,
+        stage1_ratio=0.125,
+        stage2_min_lr_ratio=0.2,
+    )
+    t_cos = CGBUFATrainer(cfg_cos, out_dir=tmp_path / "s2_cos", device="cpu")
+    s1 = t_cos.stage1_end_steps
+    assert s1 == 1536
+    t_cos.env_steps = s1
+    t_cos._maybe_transition_to_stage2()
+    t_cos.stage2_updates = 100  # 已过 warmup
+
+    t_cos.env_steps = s1
+    t_cos._update_stage2_warmup_lr()
+    lr_start = {g["name"]: float(g["lr"]) for g in t_cos.optimizer.param_groups}
+
+    t_cos.env_steps = (s1 + 32768) // 2
+    t_cos._update_stage2_warmup_lr()
+    lr_mid = {g["name"]: float(g["lr"]) for g in t_cos.optimizer.param_groups}
+
+    t_cos.env_steps = 32768
+    t_cos._update_stage2_warmup_lr()
+    lr_end = {g["name"]: float(g["lr"]) for g in t_cos.optimizer.param_groups}
+
+    assert math.isclose(lr_start["upper"], cfg_cos.lr, rel_tol=1e-6)
+    assert math.isclose(lr_start["lower_query"], 0.01, rel_tol=1e-6)
+    assert lr_start["upper"] > lr_mid["upper"] > lr_end["upper"]
+    assert lr_start["lower_query"] > lr_mid["lower_query"] > lr_end["lower_query"]
+    assert math.isclose(lr_end["upper"], 0.2 * cfg_cos.lr, rel_tol=1e-6)
+    assert math.isclose(lr_end["lower_query"], 0.002, rel_tol=1e-6)
+
+    # 2. 从 32,768 步续训至 65,536 步：p2 按 65,536 重新归一化平滑衔接
+    ckpt_32k = t_cos.save_checkpoint(tag="latest")
+    cfg_65k = CGBUFAConfig(
+        mode="cg_bufa",
+        seed=43,
+        total_env_steps=65536,
+        stage1_ratio=0.125,
+        stage2_min_lr_ratio=0.2,
+    )
+    t_65k = CGBUFATrainer(cfg_65k, out_dir=tmp_path / "s2_65k", device="cpu")
+    t_65k.load_checkpoint(ckpt_32k, restore_rng=True)
+    assert t_65k.env_steps == 32768
+    t_65k._update_stage2_warmup_lr()
+    lr_resumed = {g["name"]: float(g["lr"]) for g in t_65k.optimizer.param_groups}
+    expected_p2 = (32768 - s1) / (65536 - s1)
+    expected_decay = 0.2 + 0.5 * 0.8 * (1.0 + math.cos(math.pi * expected_p2))
+    assert math.isclose(lr_resumed["upper"], cfg_65k.lr * expected_decay, rel_tol=1e-5)
+    assert math.isclose(lr_resumed["lower_query"], 0.01 * expected_decay, rel_tol=1e-5)
+
+    # 3. 零泄露训练内验证集仅取自训练池不同规模工况，且 best.pt 与 best_val_j 正确持久化
+    val_specs = t_cos._select_train_val_specs()
+    assert len(val_specs) == 2
+    assert {str(s["dataset_scale"]) for s in val_specs} == {"680", "283"}
+    assert all("train_" in str(s["condition"]) for s in val_specs)
+
+    vres = t_cos.run_train_validation(max_decisions=1500)
+    assert math.isfinite(vres["val_j"]) and vres["val_j"] > 0.0
+    t_cos.best_val_j = float(vres["val_j"])
+    best_pt = t_cos.save_checkpoint(tag="best")
+    t_cos.best_checkpoint_path = str(best_pt)
+    latest_with_best = t_cos.save_checkpoint(tag="latest")
+    assert best_pt.is_file() and best_pt.name == "cg_bufa_s43_best.pt"
+
+    t_reload = CGBUFATrainer(cfg_cos, out_dir=tmp_path / "s2_reload", device="cpu")
+    t_reload.load_checkpoint(latest_with_best, restore_rng=False)
+    assert math.isclose(t_reload.best_val_j, float(vres["val_j"]), rel_tol=1e-6)
+    assert t_reload.best_checkpoint_path == str(best_pt)

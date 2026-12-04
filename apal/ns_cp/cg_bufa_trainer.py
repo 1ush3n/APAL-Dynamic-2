@@ -36,6 +36,7 @@ from apal.envs.work3.core_types import ActionBranch, TaskStatus
 from apal.models.work3.actor_critic import ActorCriticWork3
 from apal.ns_cp.apal_plugin import APALConstraintPlugin
 from apal.ns_cp.meta import NSCPInterface
+from apal.utils.work3.objective_evaluator import evaluate_trajectory_objective
 
 TrainMode = Literal["cg_bufa", "e2e_ppo_tuned", "e2e_pcgrad_ppo"]
 VALID_TRAIN_MODES: tuple[str, ...] = ("cg_bufa", "e2e_ppo_tuned", "e2e_pcgrad_ppo")
@@ -92,6 +93,8 @@ class CGBUFAConfig:
     stage1_grounding_epochs: int = 16
     stage1_upper_temp: float = 1.50
     stage2_warmup_updates: int = 10
+    stage2_min_lr_ratio: float = 0.2
+    val_every_steps: int = 8192
     rollout_steps: int = 256
     ppo_epochs: int = 4
     minibatch_size: int = 32
@@ -127,6 +130,10 @@ class CGBUFAConfig:
             raise ValueError("micro_batch_size 必须为正整数")
         if int(self.save_every_steps) < 0:
             raise ValueError("save_every_steps 不得为负")
+        if not (0.0 < float(self.stage2_min_lr_ratio) <= 1.0):
+            raise ValueError("stage2_min_lr_ratio 必须落在 (0, 1] 内")
+        if int(self.val_every_steps) < 0:
+            raise ValueError("val_every_steps 不得为负")
 
 
 def split_actor_param_groups(actor: ActorCriticWork3) -> dict[str, list[nn.Parameter]]:
@@ -376,6 +383,8 @@ class CGBUFATrainer:
         self._spec_order: list[int] = self._build_spec_order(epoch=0)
         self._current_stage: int = 1 if config.mode == "cg_bufa" else 2
         self._completed_ep_rewards: list[float] = []
+        self.best_val_j: float = float("inf")
+        self.best_checkpoint_path: str | None = None
 
         self.optimizer = self._build_optimizer(stage=self._current_stage)
         self._apply_stage_freeze(stage=self._current_stage)
@@ -515,15 +524,22 @@ class CGBUFATrainer:
         if self.config.mode != "cg_bufa" or self._current_stage != 2:
             return
         warmup = max(1, int(self.config.stage2_warmup_updates))
-        scale = min(1.0, float(self.stage2_updates + 1) / float(warmup))
+        warmup_scale = min(1.0, float(self.stage2_updates + 1) / float(warmup))
+        s1 = self.stage1_end_steps
+        s2_total = max(1, int(self.config.total_env_steps) - s1)
+        p2 = min(1.0, max(0.0, float(self.env_steps - s1) / float(s2_total)))
+        min_ratio = float(self.config.stage2_min_lr_ratio)
+        decay = min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * p2))
         base_lr = float(self.config.lr)
         mults = {"upper": 1.0, "encoder": 0.5, "lower_mlp": 0.5, "lower": 0.5, "critic": 1.0}
         for group in self.optimizer.param_groups:
             name = str(group.get("name", "upper"))
             if name == "lower_query":
-                group["lr"] = 0.01
+                group["lr"] = 0.01 * decay
                 continue
-            group["lr"] = base_lr * mults.get(name, 1.0) * (scale if name == "upper" else 1.0)
+            group["lr"] = base_lr * mults.get(name, 1.0) * (
+                warmup_scale * decay if name == "upper" else decay
+            )
 
     def _current_ent_coef(self) -> float:
         progress = min(1.0, float(self.env_steps) / float(max(1, self.config.total_env_steps)))
@@ -569,14 +585,14 @@ class CGBUFATrainer:
                 lambda _m, _inp, out: out * inv_t
             )
         try:
-            with torch.inference_mode():
+            with torch.no_grad():
                 act, total_lp, val, rec = self.actor.select_snapshot(snap, deterministic=False)
         finally:
             if hook is not None:
                 hook.remove()
 
         assert act is not None
-        with torch.inference_mode():
+        with torch.no_grad():
             # 立刻将 rec 内图快照克隆回 CPU（彻底杜绝任何 CUDA 残留）
             if rec.get("graph_snapshot") is not None:
                 rec["graph_snapshot"] = rec["graph_snapshot"].clone().cpu()
@@ -740,7 +756,7 @@ class CGBUFATrainer:
                 snap_end = proxy.build_model_snapshot(
                     self.actor, allow_postpone=True, lazy_worker_only=True
                 )
-                with torch.inference_mode():
+                with torch.no_grad():
                     _, _, last_v, _ = self.actor.select_snapshot(snap_end, deterministic=True)
                 del snap_end
             # 及时断开 env / proxy 引用（含 TaskRuntimeState._state_ref 循环引用），避免 CPU 内存驻留
@@ -1214,7 +1230,7 @@ class CGBUFATrainer:
         try:
             self.actor.eval()
             subset = sample_items[: min(8, len(sample_items))]
-            with torch.inference_mode():
+            with torch.no_grad():
                 s_feats = torch.stack([it.state_feat_cpu for it in subset])
                 t_feats = torch.stack([it.time_feat_cpu for it in subset])
                 recs_dev = [_record_to_device_safe(it.record_cpu, self.device) for it in subset]
@@ -1288,7 +1304,16 @@ class CGBUFATrainer:
             else 0.0
         )
         enc_params = self.param_groups["encoder"]
+        total_enc_elems = sum(p.numel() for p in enc_params)
         micro_bs_cfg = max(1, int(self.config.micro_batch_size))
+
+        def _safe_enc_grad(loss_tensor: torch.Tensor) -> torch.Tensor:
+            if not loss_tensor.requires_grad:
+                return torch.zeros(total_enc_elems, device=self.device, dtype=torch.float32)
+            g_raw = torch.autograd.grad(
+                loss_tensor, enc_params, retain_graph=True, allow_unused=True
+            )
+            return _flatten_grads(g_raw, enc_params, self.device)
 
         pol_losses: list[float] = []
         val_losses: list[float] = []
@@ -1398,33 +1423,22 @@ class CGBUFATrainer:
                         )
 
                     if use_pcgrad:
-                        g_up_raw = torch.autograd.grad(
-                            loss_up, enc_params, retain_graph=True, allow_unused=True
-                        )
-                        g_lo_raw = torch.autograd.grad(
-                            loss_lo, enc_params, retain_graph=True, allow_unused=True
-                        )
-                        gu_part = _flatten_grads(g_up_raw, enc_params, self.device)
-                        gl_part = _flatten_grads(g_lo_raw, enc_params, self.device)
+                        gu_part = _safe_enc_grad(loss_up)
+                        gl_part = _safe_enc_grad(loss_lo)
                         gu_flat_accum = gu_part if gu_flat_accum is None else (gu_flat_accum + gu_part)
                         gl_flat_accum = gl_part if gl_flat_accum is None else (gl_flat_accum + gl_part)
                         pol_part = loss_up + loss_lo
                         mb_loss = (
                             pol_part + self.config.vf_coef * val_loss - ent_coef * ent_mean
                         )
-                        mb_loss.backward()
+                        if mb_loss.requires_grad:
+                            mb_loss.backward()
                     else:
                         # 仅首个 minibatch 的首个 micro-batch 轻量采样 encoder 上下层梯度余弦
                         if not grad_cosines:
-                            g_up_d = torch.autograd.grad(
-                                loss_up, enc_params, retain_graph=True, allow_unused=True
-                            )
-                            g_lo_d = torch.autograd.grad(
-                                loss_lo, enc_params, retain_graph=True, allow_unused=True
-                            )
                             _, _, cos_val = pcgrad_project(
-                                _flatten_grads(g_up_d, enc_params, self.device),
-                                _flatten_grads(g_lo_d, enc_params, self.device),
+                                _safe_enc_grad(loss_up),
+                                _safe_enc_grad(loss_lo),
                             )
                             grad_cosines.append(cos_val)
                         pol_part = loss_tot
@@ -1434,7 +1448,8 @@ class CGBUFATrainer:
                             - ent_coef * ent_mean
                             + grd_loss
                         )
-                        mb_loss.backward()
+                        if mb_loss.requires_grad:
+                            mb_loss.backward()
 
                     pol_accum += float(pol_part.detach().item())
                     val_accum += float(val_loss.detach().item())
@@ -1513,6 +1528,69 @@ class CGBUFATrainer:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         return row
 
+    def _select_train_val_specs(self) -> list[dict[str, Any]]:
+        """零测试泄露：仅从当前训练实例池 self.specs 中确定性选取固定 2 个不同规模的训练工况。"""
+        by_scale: dict[str, list[dict[str, Any]]] = {}
+        for spec in self.specs:
+            scale = str(spec.get("dataset_scale", "default"))
+            by_scale.setdefault(scale, []).append(spec)
+        selected: list[dict[str, Any]] = []
+        for scale in sorted(by_scale.keys()):
+            selected.append(by_scale[scale][0])
+            if len(selected) >= 2:
+                break
+        if len(selected) < 2:
+            for spec in self.specs:
+                if spec not in selected:
+                    selected.append(spec)
+                if len(selected) >= 2:
+                    break
+        return selected
+
+    def run_train_validation(self, *, max_decisions: int = 3000) -> dict[str, Any]:
+        """在训练池内固定 2 个不同规模变体上做 FP32 贪心轻量验证（严禁触碰评测套件）。"""
+        val_specs = self._select_train_val_specs()
+        was_training = self.actor.training
+        self.actor.eval()
+        j_list: list[float] = []
+        post_list: list[float] = []
+        conds: list[str] = []
+        try:
+            with torch.no_grad(), torch.amp.autocast(
+                device_type=self.device.type, enabled=False
+            ):
+                for spec in val_specs:
+                    env = build_work3_env(spec, weights=WORK3_OFFICIAL_WEIGHTS)
+                    proxy = VisibleOnlyEnvProxy(env)
+                    done = False
+                    steps = 0
+                    while not done and steps < int(max_decisions):
+                        snap = proxy.build_model_snapshot(
+                            self.actor, allow_postpone=True, lazy_worker_only=True
+                        )
+                        act, _, _, _ = self.actor.select_snapshot(snap, deterministic=True)
+                        del snap
+                        assert act is not None
+                        _, _, terminated, truncated, _ = env.step(act)
+                        done = bool(terminated or truncated)
+                        steps += 1
+                    breakdown = evaluate_trajectory_objective(
+                        env.state, weights=WORK3_OFFICIAL_WEIGHTS
+                    )
+                    j_val = float(breakdown.j_total) if done else float(env.cumulative_cost)
+                    j_list.append(j_val)
+                    post_list.append(float(breakdown.total_postpone_count))
+                    conds.append(str(spec.get("condition", "train_val")))
+                    del proxy, env
+        finally:
+            self.actor.train(was_training)
+            gc.collect()
+        return {
+            "val_j": float(np.mean(j_list)) if j_list else float("inf"),
+            "val_postpones": float(np.mean(post_list)) if post_list else 0.0,
+            "val_conditions": conds,
+        }
+
     def save_checkpoint(self, tag: str = "latest") -> Path:
         """原子保存完整断点续训检查点（临时文件 + os.replace；tag='latest' 固定落盘 checkpoints/latest.pt）。"""
         ckpt_path = (
@@ -1540,6 +1618,8 @@ class CGBUFATrainer:
             "spec_idx": int(self._spec_idx),
             "spec_epoch": int(self._spec_epoch),
             "spec_order": list(self._spec_order),
+            "best_val_j": float(self.best_val_j),
+            "best_checkpoint_path": self.best_checkpoint_path,
             "reward_rms": self.reward_rms.state_dict(),
             "completed_ep_rewards": list(self._completed_ep_rewards[-50:]),
             "rng_state": rng_state,
@@ -1550,7 +1630,7 @@ class CGBUFATrainer:
         return ckpt_path
 
     def load_checkpoint(self, ckpt_path: Path, *, restore_rng: bool = True) -> dict[str, Any]:
-        """加载断点检查点并无缝恢复训练阶段、初始锚点、优化器与 RNG 状态。"""
+        """加载断点检查点并无缝恢复训练阶段、初始锚点、优化器、best_val_j 与 RNG 状态。"""
         payload = torch.load(Path(ckpt_path), map_location="cpu", weights_only=False)
         self.actor.load_state_dict(payload["actor_critic_state_dict"], strict=True)
         if "init_state_dict" in payload:
@@ -1562,6 +1642,9 @@ class CGBUFATrainer:
         self.stage2_updates = int(payload.get("stage2_updates", 0))
         self._spec_idx = int(payload.get("spec_idx", 0))
         self._spec_epoch = int(payload.get("spec_epoch", 0))
+        self.best_val_j = float(payload.get("best_val_j", float("inf")))
+        saved_best_ckpt = payload.get("best_checkpoint_path")
+        self.best_checkpoint_path = str(saved_best_ckpt) if saved_best_ckpt else None
         saved_order = payload.get("spec_order")
         if isinstance(saved_order, list) and len(saved_order) == len(self.specs):
             self._spec_order = [int(i) for i in saved_order]
@@ -1590,7 +1673,7 @@ class CGBUFATrainer:
         return payload
 
     def train(self, *, resume_from: Path | None = None) -> dict[str, Any]:
-        """执行完整 From-Scratch 训练循环（支持周期原子断点落盘与 --resume 无缝续训）。"""
+        """执行完整 From-Scratch 训练循环（支持周期原子断点落盘、零泄露验证选优与 --resume 无缝续训）。"""
         t0 = perf_counter()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -1600,8 +1683,11 @@ class CGBUFATrainer:
         start_steps = int(self.env_steps)
         target_steps = int(self.config.total_env_steps)
         save_every = int(self.config.save_every_steps)
+        val_every = int(self.config.val_every_steps)
         last_saved_step = start_steps
+        last_val_step = start_steps
         last_metrics: dict[str, Any] = {}
+        val_history: list[dict[str, Any]] = []
 
         while self.env_steps < target_steps:
             self._maybe_transition_to_stage2()
@@ -1619,6 +1705,36 @@ class CGBUFATrainer:
             del items
             gc.collect()
 
+            val_suffix = ""
+            if (
+                val_every > 0
+                and self.env_steps >= self.stage1_end_steps
+                and (self.env_steps - last_val_step) >= val_every
+            ):
+                vres = self.run_train_validation()
+                val_j = float(vres["val_j"])
+                val_post = float(vres["val_postpones"])
+                improved = val_j < self.best_val_j
+                if improved:
+                    self.best_val_j = val_j
+                    best_path = self.save_checkpoint(tag="best")
+                    self.best_checkpoint_path = str(best_path)
+                val_history.append(
+                    {
+                        "env_steps": int(self.env_steps),
+                        "val_j": val_j,
+                        "best_val_j": float(self.best_val_j),
+                        "val_postpones": val_post,
+                        "improved": improved,
+                        "val_conditions": list(vres["val_conditions"]),
+                    }
+                )
+                last_val_step = int(self.env_steps)
+                val_suffix = (
+                    f" val_J={val_j:.4f} best_val_J={self.best_val_j:.4f}"
+                    f" val_post={val_post:.1f}"
+                )
+
             if save_every > 0 and (self.env_steps - last_saved_step) >= save_every:
                 self.save_checkpoint(tag="latest")
                 last_saved_step = int(self.env_steps)
@@ -1629,7 +1745,8 @@ class CGBUFATrainer:
                 f"grd={last_metrics['grounding_loss']:.4f} align={last_metrics['lower_frontier_align_acc']:.3f} "
                 f"qwn={last_metrics['query_worker_weight_norm']:.3f} "
                 f"cos={last_metrics['grad_cosine_upper_lower']:+.3f} dorm={last_metrics['dormant_ratio']:.3f} "
-                f"vram={last_metrics['peak_vram_allocated_mb']:.1f}/{last_metrics['peak_vram_reserved_mb']:.1f}MB",
+                f"vram={last_metrics['peak_vram_allocated_mb']:.1f}/{last_metrics['peak_vram_reserved_mb']:.1f}MB"
+                f"{val_suffix}",
                 flush=True,
             )
 
@@ -1653,6 +1770,11 @@ class CGBUFATrainer:
             "updates": int(self.updates),
             "train_wall_sec": wall_sec,
             "checkpoint": str(final_ckpt),
+            "best_checkpoint": self.best_checkpoint_path,
+            "best_val_j": (
+                float(self.best_val_j) if math.isfinite(self.best_val_j) else None
+            ),
+            "val_history": val_history,
             "metrics_jsonl": str(self.metrics_path),
             "peak_vram_allocated_mb": vram_alloc,
             "peak_vram_reserved_mb": vram_res,

@@ -97,13 +97,43 @@ class HGNNEncoder(nn.Module):
             ei_w = edge_index_dict[("task", "done_by", "worker")]
             edge_index_dict[("worker", "does", "task")] = torch.stack([ei_w[1], ei_w[0]], dim=0)
 
+        t_ptr = getattr(data["task"], "ptr", None)
+        is_batched = t_ptr is not None and int(t_ptr.numel()) > 1
+        partial_edge_node_masks: dict[tuple[str, str, str], torch.Tensor] = {}
+        if is_batched and edge_index_dict:
+            num_graphs = int(t_ptr.numel()) - 1
+            for et, ei in edge_index_dict.items():
+                dst_type = et[2]
+                dst_batch = getattr(data[dst_type], "batch", None)
+                if dst_batch is None:
+                    continue
+                has_edge = torch.zeros(num_graphs, dtype=torch.bool, device=dev)
+                has_edge[dst_batch[ei[1]]] = True
+                if not bool(has_edge.all().item()):
+                    partial_edge_node_masks[et] = has_edge[dst_batch].unsqueeze(-1)
+
         for conv, norm_dict in zip(self.convs, self.norms):
             if edge_index_dict:
-                active_conv = HeteroConv(
-                    {et: conv.convs[et] for et in edge_index_dict if et in conv.convs},
-                    aggr="sum",
-                )
-                out_dict = active_conv(x_dict, edge_index_dict)
+                if not partial_edge_node_masks:
+                    active_conv = HeteroConv(
+                        {et: conv.convs[et] for et in edge_index_dict if et in conv.convs},
+                        aggr="sum",
+                    )
+                    out_dict = active_conv(x_dict, edge_index_dict)
+                else:
+                    # 对仅在部分子图出现的边类（如 done_by/does），屏蔽无该边子图的节点输出，
+                    # 防止 GATv2Conv.bias 泄漏到空边子图，确保合批前向与反向梯度与逐图 100% 等价
+                    out_dict = {}
+                    for et, ei in edge_index_dict.items():
+                        if et not in conv.convs:
+                            continue
+                        src_t, _, dst_t = et
+                        edge_out = conv.convs[et]((x_dict[src_t], x_dict[dst_t]), ei)
+                        node_mask = partial_edge_node_masks.get(et)
+                        if node_mask is not None:
+                            edge_out = edge_out * node_mask.to(edge_out.dtype)
+                        prev_out = out_dict.get(dst_t)
+                        out_dict[dst_t] = edge_out if prev_out is None else (prev_out + edge_out)
             else:
                 out_dict = {}
             next_x: dict[str, torch.Tensor] = {}
@@ -118,6 +148,29 @@ class HGNNEncoder(nn.Module):
         h_t = x_dict["task"]
         h_w = x_dict["worker"]
         h_s = x_dict["station"]
+        if is_batched:
+            # PyG Batch 合批模式：按各子图 ptr 逐图求均值，确保与逐图编码在 FP32 下逐位等价
+            w_ptr = data["worker"].ptr
+            s_ptr = data["station"].ptr
+            num_graphs = int(t_ptr.numel()) - 1
+            pooled = torch.stack(
+                [
+                    torch.cat(
+                        [
+                            h_t[int(t_ptr[i]) : int(t_ptr[i + 1])].mean(dim=0),
+                            h_w[int(w_ptr[i]) : int(w_ptr[i + 1])].mean(dim=0),
+                            h_s[int(s_ptr[i]) : int(s_ptr[i + 1])].mean(dim=0),
+                        ],
+                        dim=-1,
+                    )
+                    for i in range(num_graphs)
+                ],
+                dim=0,
+            )  # [B, 3D]
+            g = self.global_proj(pooled)  # [B, D]
+            assert g.shape == (num_graphs, self.hidden_dim)
+            return h_t, h_w, h_s, g
+
         g = self.global_proj(
             torch.cat(
                 [h_t.mean(dim=0, keepdim=True), h_w.mean(dim=0, keepdim=True), h_s.mean(dim=0, keepdim=True)],

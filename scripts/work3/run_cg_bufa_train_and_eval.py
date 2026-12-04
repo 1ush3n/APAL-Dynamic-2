@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import numpy as np
+import torch
 
 from apal.baselines_work3.harness import (
     FrozenActorPolicyAdapter,
@@ -30,6 +31,7 @@ from apal.baselines_work3.harness import (
     load_suite_specs,
 )
 from apal.baselines_work3.integrity_guard import IntegrityGuard
+from apal.models.work3.actor_critic import ActorCriticWork3
 from apal.ns_cp.cg_bufa_trainer import CGBUFAConfig, CGBUFATrainer, VALID_TRAIN_MODES
 
 PYTHON_EXE: str = sys.executable
@@ -38,12 +40,14 @@ PYTHON_EXE: str = sys.executable
 def run_independent_cold_replay(
     trace_jobs: list[tuple[str, str, Path]],
     out_dir: Path,
+    *,
+    eval_subdir: str = "eval",
 ) -> dict[str, Any]:
     """在全新独立 Python 子进程中冷复算全部轨迹并硬断言 err_J == 0.0、err_postpones == 0。"""
     if not trace_jobs:
         return {"checked": 0, "passed": 0, "max_abs_err_J": 0.0, "max_err_postpones": 0, "details": []}
     payload = [
-        [suite_name, algo_name, str(out_dir / "eval" / suite_name), str(tpath)]
+        [suite_name, algo_name, str(out_dir / eval_subdir / suite_name), str(tpath)]
         for suite_name, algo_name, tpath in trace_jobs
     ]
     code = r"""
@@ -122,16 +126,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--gamma", type=float, default=0.995)
     parser.add_argument("--potential-shaping-coef", type=float, default=0.0)
+    parser.add_argument("--stage2-min-lr-ratio", type=float, default=0.2)
+    parser.add_argument("--val-every-steps", type=int, default=8192)
     parser.add_argument("--save-every-steps", type=int, default=4096)
     parser.add_argument("--rollout-steps", type=int, default=256)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--eval-best", action="store_true", help="若存在 best.pt 则额外评测并与 final 并列写入 summary.json")
     parser.add_argument("--skip-eval", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="256 步极速训练 + 680/nominal 1 局评测与冷复算")
     args = parser.parse_args(argv)
 
     total_steps = 256 if args.smoke else int(args.total_env_steps)
     rollout_steps = 64 if args.smoke else int(args.rollout_steps)
+    val_every_steps = 0 if args.smoke else int(args.val_every_steps)
     out_dir = (
         Path(args.out_dir)
         if args.out_dir is not None
@@ -153,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
         lr=float(args.lr),
         gamma=float(args.gamma),
         potential_shaping_coef=float(args.potential_shaping_coef),
+        stage2_min_lr_ratio=float(args.stage2_min_lr_ratio),
+        val_every_steps=val_every_steps,
         save_every_steps=int(args.save_every_steps),
         rollout_steps=rollout_steps,
         ppo_epochs=2 if args.smoke else 4,
@@ -161,13 +171,18 @@ def main(argv: list[str] | None = None) -> int:
     trainer = CGBUFATrainer(cfg, out_dir=out_dir)
     train_res = trainer.train(resume_from=args.resume)
 
-    eval_rows: list[dict[str, Any]] = []
-    trace_jobs: list[tuple[str, str, Path]] = []
-    if not args.skip_eval:
+    def _run_eval_for_actor(
+        actor_obj: ActorCriticWork3,
+        *,
+        policy_name: str,
+        eval_subdir: str,
+    ) -> tuple[list[dict[str, Any]], list[tuple[str, str, Path]]]:
+        rows: list[dict[str, Any]] = []
+        jobs: list[tuple[str, str, Path]] = []
         policy = FrozenActorPolicyAdapter(
-            name=f"{args.mode}_s{args.seed}",
+            name=policy_name,
             category="main_method" if args.mode == "cg_bufa" else "drl_from_scratch",
-            actor=trainer.actor,
+            actor=actor_obj,
             deterministic=True,
             amp_dtype="fp32",
             lazy_worker_only=True,
@@ -181,7 +196,9 @@ def main(argv: list[str] | None = None) -> int:
             ]
         )
         for suite, conds in suite_conds:
-            harness = Work3FairEvalHarness(output_dir=out_dir / "eval" / suite, suite_name=suite)
+            harness = Work3FairEvalHarness(
+                output_dir=out_dir / eval_subdir / suite, suite_name=suite
+            )
             for cond in conds:
                 row, _ = harness.evaluate_episode(
                     policy,
@@ -190,21 +207,68 @@ def main(argv: list[str] | None = None) -> int:
                     budget_tier=f"from_scratch_{total_steps}",
                     save_trace=True,
                 )
-                eval_rows.append(row)
+                rows.append(row)
                 safe_algo = policy.name.replace("/", "_").replace(" ", "_")
                 tpath = (
                     harness.traces_dir
                     / f"{safe_algo}__from_scratch_{total_steps}__s{args.seed}__{cond.replace('/', '_')}.json"
                 )
-                trace_jobs.append((suite, policy.name, tpath))
+                jobs.append((suite, policy.name, tpath))
                 print(
                     f"[EVAL:{policy.name}] {suite}/{cond}: J={row['j_total']:.4f} "
                     f"Cmax={row['cmax_hours']:.2f}h Post={row['total_postpones']} "
                     f"wall={row['episode_wall_sec']:.2f}s",
                     flush=True,
                 )
+        return rows, jobs
 
-    cold_res = run_independent_cold_replay(trace_jobs, out_dir)
+    def _pack_aggregates(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "main_680": _agg(rows, "main_industrial", "680"),
+            "main_283": _agg(rows, "main_industrial", "283"),
+            "main_all": _agg(rows, "main_industrial", None),
+            "blind_2338": _agg(rows, "blind_extrapolation", "2338"),
+            "blind_3182": _agg(rows, "blind_extrapolation", "3182"),
+            "blind_all": _agg(rows, "blind_extrapolation", None),
+        }
+
+    eval_rows: list[dict[str, Any]] = []
+    trace_jobs: list[tuple[str, str, Path]] = []
+    best_eval_section: dict[str, Any] | None = None
+    if not args.skip_eval:
+        eval_rows, trace_jobs = _run_eval_for_actor(
+            trainer.actor,
+            policy_name=f"{args.mode}_s{args.seed}",
+            eval_subdir="eval",
+        )
+        best_ckpt_str = train_res.get("best_checkpoint")
+        if args.eval_best and best_ckpt_str and Path(best_ckpt_str).is_file():
+            best_actor = ActorCriticWork3(
+                condition_queries=True,
+                query_feature_injection=True,
+                query_injection_scope="worker",
+            ).to(trainer.device)
+            best_payload = torch.load(
+                Path(best_ckpt_str), map_location="cpu", weights_only=False
+            )
+            best_actor.load_state_dict(best_payload["actor_critic_state_dict"], strict=True)
+            best_rows, best_jobs = _run_eval_for_actor(
+                best_actor,
+                policy_name=f"{args.mode}_s{args.seed}_best",
+                eval_subdir="eval_best",
+            )
+            best_cold_res = run_independent_cold_replay(
+                best_jobs, out_dir, eval_subdir="eval_best"
+            )
+            best_eval_section = {
+                "checkpoint": str(best_ckpt_str),
+                "best_val_j": train_res.get("best_val_j"),
+                "cold_replay": best_cold_res,
+                "aggregates": _pack_aggregates(best_rows),
+                "eval_rows": best_rows,
+            }
+
+    cold_res = run_independent_cold_replay(trace_jobs, out_dir, eval_subdir="eval")
     g_end = guard.verify()
     assert g_end["unchanged"] is True
 
@@ -227,21 +291,19 @@ def main(argv: list[str] | None = None) -> int:
             "lr": float(args.lr),
             "gamma": float(args.gamma),
             "potential_shaping_coef": float(args.potential_shaping_coef),
+            "stage2_min_lr_ratio": float(args.stage2_min_lr_ratio),
+            "val_every_steps": val_every_steps,
             "save_every_steps": int(args.save_every_steps),
+            "eval_best": bool(args.eval_best),
         },
         "train": train_res,
         "cold_replay": cold_res,
         "integrity_end": g_end,
-        "aggregates": {
-            "main_680": _agg(eval_rows, "main_industrial", "680"),
-            "main_283": _agg(eval_rows, "main_industrial", "283"),
-            "main_all": _agg(eval_rows, "main_industrial", None),
-            "blind_2338": _agg(eval_rows, "blind_extrapolation", "2338"),
-            "blind_3182": _agg(eval_rows, "blind_extrapolation", "3182"),
-            "blind_all": _agg(eval_rows, "blind_extrapolation", None),
-        },
+        "aggregates": _pack_aggregates(eval_rows),
         "eval_rows": eval_rows,
     }
+    if best_eval_section is not None:
+        summary["best_eval"] = best_eval_section
     (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
     md = [

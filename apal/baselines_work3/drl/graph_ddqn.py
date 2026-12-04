@@ -18,6 +18,7 @@ from typing import Any, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch_geometric.data import Batch
 
 from apal.baselines_work3.drl.common_heads import (
     ExactResumeCheckpointer,
@@ -97,21 +98,23 @@ class CompactReplayBuffer:
         return [self._buf[i] for i in indices]
 
 
-def _score_q_action(
-    model: GraphDDQNModel,
-    obs_dev: Any,
+def _score_q_from_encoded(
+    heads: Work3VariableLengthActionHeads,
+    h_t: torch.Tensor,
+    h_w: torch.Tensor,
+    h_s: torch.Tensor,
+    g: torch.Tensor,
     candidates: Sequence[MacroCandidate],
     chosen_idx: int,
     worker_steps: Sequence[tuple[int, int, tuple[int, ...], tuple[int, ...], int]],
 ) -> torch.Tensor:
-    """计算给定状态与动作的标量联合 Q 值。"""
-    h_t, h_w, h_s, g = model.encode(obs_dev)
-    macro_q = model.heads.score_macro_candidates(h_t, h_s, g, candidates)
+    """基于已编码节点嵌入与全局向量计算标量联合 Q 值（供单图与微批合批共用）。"""
+    macro_q = heads.score_macro_candidates(h_t, h_s, g, candidates)
     q_val = macro_q[int(chosen_idx)]
     if worker_steps:
         w_q_terms: list[torch.Tensor] = []
         for task_idx, station_idx, cand_indices, sel_indices, chosen_pos in worker_steps:
-            w_scores = model.heads.score_worker_candidates(
+            w_scores = heads.score_worker_candidates(
                 h_t,
                 h_w,
                 h_s,
@@ -124,6 +127,20 @@ def _score_q_action(
             w_q_terms.append(w_scores[int(chosen_pos)])
         q_val = q_val + torch.stack(w_q_terms, dim=0).mean()
     return q_val
+
+
+def _score_q_action(
+    model: GraphDDQNModel,
+    obs_dev: Any,
+    candidates: Sequence[MacroCandidate],
+    chosen_idx: int,
+    worker_steps: Sequence[tuple[int, int, tuple[int, ...], tuple[int, ...], int]],
+) -> torch.Tensor:
+    """计算给定状态与动作的标量联合 Q 值。"""
+    h_t, h_w, h_s, g = model.encode(obs_dev)
+    return _score_q_from_encoded(
+        model.heads, h_t, h_w, h_s, g, candidates, chosen_idx, worker_steps
+    )
 
 
 class GraphDDQNPolicyAdapter:
@@ -227,12 +244,14 @@ class GraphDDQNAPALAgent:
         gamma: float = 1.0,
         buffer_capacity: int = 20000,
         target_sync_updates: int = 500,
+        micro_batch_size: int = 8,
         device: str | torch.device | None = None,
     ) -> None:
         dev_str = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(dev_str if device is None else device)
         self.gamma = float(gamma)
         self.target_sync_updates = int(target_sync_updates)
+        self.micro_batch_size = max(1, int(micro_batch_size))
 
         self.online_net = GraphDDQNModel(hidden_dim=hidden_dim, num_layers=num_layers, num_heads=num_heads).to(self.device)
         self.target_net = GraphDDQNModel(hidden_dim=hidden_dim, num_layers=num_layers, num_heads=num_heads).to(self.device)
@@ -251,15 +270,27 @@ class GraphDDQNAPALAgent:
         *,
         epsilon: float,
         rng: random.Random,
+        precomputed_obs: Any | None = None,
+        precomputed_cands: list[MacroCandidate] | None = None,
+        precomputed_builder: Any | None = None,
     ) -> tuple[dict[str, Any], Any, list[MacroCandidate], int, list[tuple[int, int, tuple[int, ...], tuple[int, ...], int]]]:
-        """训练探索动作选择：返回真实动作及回放所需变长索引。"""
-        data_cpu, builder = self.graph_cache.build_observation(proxy, include_role_facts=False)
-        candidates = extract_macro_candidates(proxy, builder)
+        """训练探索动作选择：支持复用上一步刚构造的 (obs_cpu, candidates)，减少 50% CPU 构图开销。"""
+        if precomputed_obs is not None and precomputed_cands is not None:
+            data_cpu = precomputed_obs
+            candidates = precomputed_cands
+            builder = (
+                precomputed_builder
+                if precomputed_builder is not None
+                else self.graph_cache.get_builder(proxy)
+            )
+        else:
+            data_cpu, builder = self.graph_cache.build_observation(proxy, include_role_facts=False)
+            candidates = extract_macro_candidates(proxy, builder)
         # data_cpu 将写入回放池，必须保持 CPU（PyG to() 原地搬运）
         data_dev = data_cpu.clone().to(self.device)
 
         self.online_net.eval()
-        with torch.inference_mode(), torch.amp.autocast("cuda", enabled=False):
+        with torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
             h_t, h_w, h_s, g = self.online_net.encode(data_dev)
             if rng.random() < float(epsilon):
                 chosen_idx = rng.randrange(len(candidates))
@@ -320,58 +351,111 @@ class GraphDDQNAPALAgent:
                 }
         return action, data_cpu, candidates, chosen_idx, worker_steps
 
-    def train_step(self, batch: Sequence[DDQNTransition]) -> dict[str, float]:
-        """执行单步 Double-DQN 梯度更新（CUDA 上使用 BF16 AMP，严禁显存溢出）。"""
+    def train_step(
+        self,
+        batch: Sequence[DDQNTransition],
+        *,
+        micro_batch_size: int | None = None,
+        use_bf16: bool | None = None,
+    ) -> dict[str, float]:
+        """执行单步 PyG 微批合批 Double-DQN 梯度更新（数学等价于逐图串行，显存安全且 GPU 利用率大幅提升）。"""
         assert len(batch) > 0
         self.online_net.train()
         self.optimizer.zero_grad(set_to_none=True)
 
-        use_bf16 = self.device.type == "cuda"
+        amp_enabled = (self.device.type == "cuda") if use_bf16 is None else bool(use_bf16 and self.device.type == "cuda")
+        mb_size = max(1, int(self.micro_batch_size if micro_batch_size is None else micro_batch_size))
+        total_batch = float(len(batch))
         total_loss = torch.zeros((), device=self.device, dtype=torch.float32)
 
-        for tr in batch:
-            # 回放池图必须常驻 CPU：clone 后再搬运，避免 PyG to() 原地泄漏到 CUDA
-            obs_dev = tr.obs_cpu.clone().to(self.device)
-            next_dev = None
+        for start in range(0, len(batch), mb_size):
+            mb = batch[start : start + mb_size]
+            # 1. 合批编码当前观测（先 clone 保证回放池 CPU 图不被原地篡改）
+            batched_obs = Batch.from_data_list([tr.obs_cpu.clone() for tr in mb]).to(self.device)
+            t_ptr = batched_obs["task"].ptr
+            w_ptr = batched_obs["worker"].ptr
+            s_ptr = batched_obs["station"].ptr
+
             with torch.amp.autocast(
                 device_type=self.device.type,
-                dtype=torch.bfloat16 if use_bf16 else torch.float32,
-                enabled=use_bf16,
+                dtype=torch.bfloat16 if amp_enabled else torch.float32,
+                enabled=amp_enabled,
             ):
-                q_pred = _score_q_action(
-                    self.online_net,
-                    obs_dev,
-                    tr.candidates,
-                    tr.chosen_macro_idx,
-                    tr.worker_steps,
-                ).float()
+                h_t_all, h_w_all, h_s_all, g_all = self.online_net.encode(batched_obs)
+                q_preds: list[torch.Tensor] = []
+                for idx, tr in enumerate(mb):
+                    h_t_i = h_t_all[int(t_ptr[idx]) : int(t_ptr[idx + 1])]
+                    h_w_i = h_w_all[int(w_ptr[idx]) : int(w_ptr[idx + 1])]
+                    h_s_i = h_s_all[int(s_ptr[idx]) : int(s_ptr[idx + 1])]
+                    g_i = g_all[idx : idx + 1]
+                    q_pred_i = _score_q_from_encoded(
+                        self.online_net.heads,
+                        h_t_i,
+                        h_w_i,
+                        h_s_i,
+                        g_i,
+                        tr.candidates,
+                        tr.chosen_macro_idx,
+                        tr.worker_steps,
+                    ).float()
+                    q_preds.append(q_pred_i)
 
+            # 2. 合批计算块内全部非终止 next_obs 的 Double-DQN 目标值
+            target_vals: list[torch.Tensor | None] = [None] * len(mb)
+            non_term_indices: list[int] = []
             with torch.no_grad():
-                if tr.done or tr.next_obs_cpu is None or not tr.next_candidates:
-                    target_val = torch.tensor(float(tr.reward), device=self.device, dtype=torch.float32)
-                else:
-                    next_dev = tr.next_obs_cpu.clone().to(self.device)
+                for idx, tr in enumerate(mb):
+                    if tr.done or tr.next_obs_cpu is None or not tr.next_candidates:
+                        target_vals[idx] = torch.tensor(
+                            float(tr.reward), device=self.device, dtype=torch.float32
+                        )
+                    else:
+                        non_term_indices.append(idx)
+
+                batched_next = None
+                if non_term_indices:
+                    batched_next = Batch.from_data_list(
+                        [mb[idx].next_obs_cpu.clone() for idx in non_term_indices]
+                    ).to(self.device)
+                    nt_ptr = batched_next["task"].ptr
+                    ns_ptr = batched_next["station"].ptr
                     with torch.amp.autocast(
                         device_type=self.device.type,
-                        dtype=torch.bfloat16,
-                        enabled=use_bf16,
+                        dtype=torch.bfloat16 if amp_enabled else torch.float32,
+                        enabled=amp_enabled,
                     ):
-                        h_t_o, _, h_s_o, g_o = self.online_net.encode(next_dev)
-                        q_next_online = self.online_net.heads.score_macro_candidates(
-                            h_t_o, h_s_o, g_o, tr.next_candidates
-                        )
-                        best_next_idx = int(torch.argmax(q_next_online).item())
+                        h_t_o_all, _, h_s_o_all, g_o_all = self.online_net.encode(batched_next)
+                        h_t_t_all, _, h_s_t_all, g_t_all = self.target_net.encode(batched_next)
+                        for b_pos, idx in enumerate(non_term_indices):
+                            tr = mb[idx]
+                            ts0, ts1 = int(nt_ptr[b_pos]), int(nt_ptr[b_pos + 1])
+                            ss0, ss1 = int(ns_ptr[b_pos]), int(ns_ptr[b_pos + 1])
+                            q_next_online = self.online_net.heads.score_macro_candidates(
+                                h_t_o_all[ts0:ts1],
+                                h_s_o_all[ss0:ss1],
+                                g_o_all[b_pos : b_pos + 1],
+                                tr.next_candidates,
+                            )
+                            best_next_idx = int(torch.argmax(q_next_online).item())
+                            q_next_target = self.target_net.heads.score_macro_candidates(
+                                h_t_t_all[ts0:ts1],
+                                h_s_t_all[ss0:ss1],
+                                g_t_all[b_pos : b_pos + 1],
+                                tr.next_candidates,
+                            )
+                            target_vals[idx] = (
+                                float(tr.reward) + self.gamma * q_next_target[best_next_idx].float()
+                            )
 
-                        h_t_t, _, h_s_t, g_t = self.target_net.encode(next_dev)
-                        q_next_target = self.target_net.heads.score_macro_candidates(
-                            h_t_t, h_s_t, g_t, tr.next_candidates
-                        )
-                    target_val = float(tr.reward) + self.gamma * q_next_target[best_next_idx].float()
-
-            loss_i = F.smooth_l1_loss(q_pred, target_val) / float(len(batch))
-            loss_i.backward()
-            total_loss = total_loss + loss_i.detach()
-            del obs_dev, next_dev
+            loss_terms = [
+                F.smooth_l1_loss(q_p, t_v)
+                for q_p, t_v in zip(q_preds, target_vals, strict=True)
+                if t_v is not None
+            ]
+            loss_mb = torch.stack(loss_terms).sum() / total_batch
+            loss_mb.backward()
+            total_loss = total_loss + loss_mb.detach()
+            del batched_obs, batched_next
 
         grad_norm = float(
             torch.nn.utils.clip_grad_norm_(self.online_net.parameters(), max_norm=0.5).detach().item()
@@ -453,8 +537,10 @@ def train_graph_ddqn_two_stage(
     resume_from: Path | None = None,
     max_env_steps_override: int | None = None,
     train_specs: Sequence[dict[str, Any]] | None = None,
+    save_every_steps: int = 4096,
+    micro_batch_size: int = 8,
 ) -> dict[str, Any]:
-    """执行 Graph-DDQN 两阶段训练（Phase A 16384 -> Phase B +49152 断点续训，零评测集泄露）。"""
+    """执行 Graph-DDQN 两阶段训练（Phase A 16384 -> Phase B 65536 断点续训，观测复用+合批加速+周期原子断点）。"""
     cfg = load_baselines_config("drl_two_stage")
     specs = list(train_specs) if train_specs is not None else build_drl_training_specs(seed=int(seed))
     out_dir = Path(output_dir)
@@ -470,6 +556,7 @@ def train_graph_ddqn_two_stage(
         gamma=float(cfg.ddqn.gamma),
         buffer_capacity=int(cfg.ddqn.buffer_capacity),
         target_sync_updates=int(cfg.ddqn.target_sync_updates),
+        micro_batch_size=int(micro_batch_size),
     )
 
     epsilon = float(cfg.ddqn.eps_start)
@@ -477,18 +564,23 @@ def train_graph_ddqn_two_stage(
         meta = agent.load_checkpoint(Path(resume_from), restore_rng=True)
         epsilon = float(meta.get("extra", {}).get("epsilon", cfg.ddqn.eps_end))
 
-    if max_env_steps_override is not None:
-        add_steps = int(max_env_steps_override)
-    elif phase == "phase_a":
-        add_steps = int(cfg.two_stage_budget.phase_a_env_steps)
-    else:
-        add_steps = int(cfg.two_stage_budget.phase_b_env_steps)
-
     start_steps = int(agent.env_steps)
-    target_steps = start_steps + add_steps
+    if max_env_steps_override is not None:
+        target_steps = start_steps + int(max_env_steps_override)
+    elif phase == "phase_a":
+        target_steps = int(cfg.two_stage_budget.phase_a_env_steps)
+    else:
+        # phase_b 总目标严格封顶为 phase_a + phase_b（65,536 步），从 latest.pt 续训不重复叠加
+        target_steps = int(cfg.two_stage_budget.phase_a_env_steps) + int(
+            cfg.two_stage_budget.phase_b_env_steps
+        )
+
     warmup = int(cfg.ddqn.warmup_steps)
     batch_size = int(cfg.ddqn.batch_size)
     update_every = max(1, int(round(1.0 / max(1e-6, float(cfg.ddqn.updates_per_transition)))))
+    save_every = max(0, int(save_every_steps))
+    last_saved_step = start_steps
+    t_train_start = perf_counter()
 
     loss_history: list[float] = []
     spec_idx = 0
@@ -499,9 +591,20 @@ def train_graph_ddqn_two_stage(
         proxy = VisibleOnlyEnvProxy(env)
         done = False
         steps_in_ep = 0
+        # 每局初始构图一次，后续复用上一步刚算好的 (next_obs_cpu, next_cands) 砍半 CPU 构图开销
+        cur_obs_cpu, cur_builder = agent.graph_cache.build_observation(
+            proxy, include_role_facts=False
+        )
+        cur_cands = extract_macro_candidates(proxy, cur_builder)
+
         while not done and agent.env_steps < target_steps and steps_in_ep < 2000:
             action, obs_cpu, cands, c_idx, w_steps = agent.select_training_action(
-                proxy, epsilon=epsilon, rng=rng
+                proxy,
+                epsilon=epsilon,
+                rng=rng,
+                precomputed_obs=cur_obs_cpu,
+                precomputed_cands=cur_cands,
+                precomputed_builder=cur_builder,
             )
             prev_cost = float(env.cumulative_cost)
             _, _, terminated, truncated, _ = env.step(action)
@@ -509,13 +612,13 @@ def train_graph_ddqn_two_stage(
             reward = -(float(env.cumulative_cost) - prev_cost)
 
             if not done:
-                next_proxy = VisibleOnlyEnvProxy(env)
                 next_obs_cpu, next_builder = agent.graph_cache.build_observation(
-                    next_proxy, include_role_facts=False
+                    proxy, include_role_facts=False
                 )
-                next_cands = extract_macro_candidates(next_proxy, next_builder)
+                next_cands = extract_macro_candidates(proxy, next_builder)
             else:
                 next_obs_cpu = None
+                next_builder = None
                 next_cands = []
 
             agent.replay.push(
@@ -530,6 +633,10 @@ def train_graph_ddqn_two_stage(
                     done=done,
                 )
             )
+            cur_obs_cpu = next_obs_cpu
+            cur_builder = next_builder
+            cur_cands = next_cands
+
             agent.env_steps += 1
             steps_in_ep += 1
             epsilon = max(float(cfg.ddqn.eps_end), epsilon * float(cfg.ddqn.eps_decay))
@@ -538,6 +645,24 @@ def train_graph_ddqn_two_stage(
                 if len(agent.replay) >= warmup or max_env_steps_override is not None:
                     metrics = agent.train_step(agent.replay.sample(batch_size, rng))
                     loss_history.append(metrics["loss"])
+
+            if save_every > 0 and (agent.env_steps - last_saved_step) >= save_every:
+                agent.save_checkpoint(
+                    ckpt_dir,
+                    prefix=f"graph_ddqn_s{seed}",
+                    tag="latest",
+                    phase=phase,
+                    extra={"epsilon": epsilon},
+                )
+                last_saved_step = int(agent.env_steps)
+                avg_loss = float(sum(loss_history[-64:]) / max(1, len(loss_history[-64:])))
+                elapsed = float(perf_counter() - t_train_start)
+                print(
+                    f"[graph_ddqn|{phase}] steps={agent.env_steps}/{target_steps} "
+                    f"upd={agent.total_updates} loss={avg_loss:.4f} eps={epsilon:.4f} "
+                    f"elapsed={elapsed:.1f}s",
+                    flush=True,
+                )
 
     saved_pt = agent.save_checkpoint(
         ckpt_dir,
